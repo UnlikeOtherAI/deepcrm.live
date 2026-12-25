@@ -4,7 +4,6 @@ import {
   canSee,
   definePipeline as engineDefinePipeline,
   listPipeline as engineListPipeline,
-  loadSchema,
   pipelineSummary as enginePipelineSummary,
   setRecordStage as engineSetRecordStage,
   updatePipeline as engineUpdatePipeline,
@@ -26,6 +25,7 @@ import {
 } from '@deepcrm/schemas'
 
 import type { AppDeps } from '../deps.js'
+import { loadRequestSchema } from './context.js'
 import { checkPolicy, loadPolicyEvaluator, type PolicyRequest } from './policy.js'
 import { recordBoundary } from './record-boundary.js'
 import {
@@ -214,7 +214,7 @@ function presentPipeline(value: Awaited<ReturnType<typeof engineListPipeline>>) 
 
 export async function definePipeline(deps: AppDeps, ctx: ActorContext, input: unknown) {
   const parsed = CrmPipelineDefine.in.parse(input)
-  const schema = await loadSchema(deps.db, ctx.tenant)
+  const schema = await loadRequestSchema(deps, ctx)
   return runSchemaDefine(deps, ctx, async (tx, actor) => {
     const result = await engineDefinePipeline(tx, ctx.tenant, actor, schema, {
       objectType: parsed.object_type,
@@ -236,7 +236,7 @@ export async function definePipeline(deps: AppDeps, ctx: ActorContext, input: un
 
 export async function updatePipeline(deps: AppDeps, ctx: ActorContext, input: unknown) {
   const parsed = CrmPipelineUpdate.in.parse(input)
-  const schema = await loadSchema(deps.db, ctx.tenant)
+  const schema = await loadRequestSchema(deps, ctx)
   return runSchemaDefine(deps, ctx, async (tx, actor) => {
     const result = await engineUpdatePipeline(tx, ctx.tenant, actor, schema, {
       objectType: parsed.object_type,
@@ -277,17 +277,21 @@ async function checkPolicyOrThrow(
 export async function setPipelineStage(deps: AppDeps, ctx: ActorContext, input: unknown) {
   const parsed = CrmPipelineStageSet.in.parse(input)
   return recordBoundary(deps.db, deps.ids, ctx, async () => {
-    const schema = await loadSchema(deps.db, ctx.tenant)
-    const record = await deps.db.record.findFirst({
-      where: { id: parsed.record_id, organizationId: ctx.tenant.organizationId, teamId: ctx.tenant.teamId },
-      include: { visibilityGrants: true },
-    })
+    const teamScopes = [{ scope: 'team' as const, id: ctx.tenant.teamId }]
+    const [schema, record, evaluator] = await Promise.all([
+      loadRequestSchema(deps, ctx),
+      deps.db.record.findFirst({
+        where: { id: parsed.record_id, organizationId: ctx.tenant.organizationId, teamId: ctx.tenant.teamId },
+        include: { visibilityGrants: true },
+      }),
+      loadPolicyEvaluator(deps.db, ctx, [{ resourceType: 'record', action: 'edit', scopes: teamScopes }]),
+    ])
     if (record === null || record.deletedAt !== null || record.mergedIntoId !== null || !canSee(ctx, record)) {
       throw new ServiceError(ErrorCode.NOT_FOUND, 'Record not found')
     }
     const objectType = schema.objectTypesById.get(record.objectTypeId)
     if (objectType === undefined) throw new ServiceError(ErrorCode.SCHEMA_CONFLICT, 'Schema metadata is inconsistent')
-    const decision = await checkPolicy(deps.db, ctx, {
+    const decision = evaluator.evaluate({
       resourceType: 'record',
       action: 'edit',
       scopes: [{ scope: 'team', id: ctx.tenant.teamId }, { scope: 'object_type', id: objectType.id }],
@@ -337,7 +341,14 @@ export async function pipelineSummary(
 ) {
   return recordBoundary(deps.db, deps.ids, ctx, async () => {
     const normalized = parseSummary(input)
-    const schema = await loadSchema(deps.db, ctx.tenant)
+    const teamScopes = [{ scope: 'team' as const, id: ctx.tenant.teamId }]
+    const [schema, evaluator] = await Promise.all([
+      loadRequestSchema(deps, ctx),
+      loadPolicyEvaluator(deps.db, ctx, [
+        { resourceType: 'record', action: 'view', scopes: teamScopes },
+        { resourceType: 'attribute', action: 'view', scopes: teamScopes },
+      ]),
+    ])
     const objectType = selectedObjectType(schema, normalized.objectType)
     const selectedAmount = normalized.amountAttribute === undefined
       ? undefined
@@ -348,7 +359,6 @@ export async function pipelineSummary(
     const scopes = queryScopes(ctx, objectType)
     const recordRequest: PolicyRequest = { resourceType: 'record', action: 'view', scopes }
     const attributeRequests = sensitiveAttributes.map((attribute) => attributeRequest(scopes, attribute))
-    const evaluator = await loadPolicyEvaluator(deps.db, ctx, [recordRequest, ...attributeRequests])
     await preauthorize(deps, ctx, objectType, evaluator, [recordRequest, ...attributeRequests], 'crm_pipeline_summary')
     const result = await enginePipelineSummary(deps.db, ctx.tenant, ctx, schema, objectType, normalized)
     return CrmPipelineSummary.out.parse({

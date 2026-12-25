@@ -1,5 +1,5 @@
 import { tenantWhere, type Prisma } from '@deepcrm/db'
-import { loadSchema, type LoadedAttribute, type LoadedObjectType, type LoadedSchema } from '@deepcrm/schema-engine'
+import { type LoadedAttribute, type LoadedObjectType, type LoadedSchema } from '@deepcrm/schema-engine'
 import {
   ErrorCode,
   ServiceError,
@@ -12,6 +12,7 @@ import {
 } from '@deepcrm/schemas'
 
 import type { AppDeps } from '../deps.js'
+import { loadRequestSchema } from './context.js'
 import { loadPolicyEvaluator, type PolicyEvaluator, type PolicyRequest, type PolicyScopeRef } from './policy.js'
 import { MatchCandidates, PendingSubmission } from './proposal-store.js'
 import { objectIdScopes } from './record-write-authorization.js'
@@ -168,33 +169,36 @@ export async function listProposals(
 ): Promise<CrmProposalsListOutput> {
   requireOnBehalfOf(ctx)
   const cursor = decodeCursor(input.cursor)
-  const schema = await loadSchema(deps.db, ctx.tenant)
-  const rows = await deps.db.recordProposal.findMany({
-    where: {
-      ...tenantWhere(ctx.tenant),
-      ...(input.status === undefined ? {} : { status: input.status }),
-      ...(input.kind === undefined ? {} : { kind: input.kind }),
-      ...(input.record_id === undefined ? {} : { recordId: input.record_id }),
-      ...(input.source_id === undefined ? {} : { sourceId: input.source_id }),
-      OR: [{ kind: 'match' }, { record: { is: liveVisible(ctx) } }],
-      ...(cursor === null ? {} : {
-        AND: [{ OR: [
-          { createdAt: { gt: new Date(cursor.createdAt) } },
-          { createdAt: new Date(cursor.createdAt), id: { gt: cursor.id } },
-        ] }],
-      }),
-    },
-    orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-    take: input.limit + 1,
-  })
+  const [schema, rows, evaluator] = await Promise.all([
+    loadRequestSchema(deps, ctx),
+    deps.db.recordProposal.findMany({
+      where: {
+        ...tenantWhere(ctx.tenant),
+        ...(input.status === undefined ? {} : { status: input.status }),
+        ...(input.kind === undefined ? {} : { kind: input.kind }),
+        ...(input.record_id === undefined ? {} : { recordId: input.record_id }),
+        ...(input.source_id === undefined ? {} : { sourceId: input.source_id }),
+        OR: [{ kind: 'match' }, { record: { is: liveVisible(ctx) } }],
+        ...(cursor === null ? {} : {
+          AND: [{ OR: [
+            { createdAt: { gt: new Date(cursor.createdAt) } },
+            { createdAt: new Date(cursor.createdAt), id: { gt: cursor.id } },
+          ] }],
+        }),
+      },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      take: input.limit + 1,
+    }),
+    loadPolicyEvaluator(deps.db, ctx, policyRequests(ctx)),
+  ])
   const page = rows.slice(0, input.limit)
-  const records = await deps.db.record.findMany({
-    where: { ...liveVisible(ctx), id: { in: recordIds(page) } },
+  const ids = recordIds(page)
+  const records = ids.length === 0 ? [] : await deps.db.record.findMany({
+    where: { ...liveVisible(ctx), id: { in: ids } },
     select: { id: true, objectTypeId: true, displayName: true, version: true, data: true },
   })
   const context: Context = {
-    ctx, schema,
-    evaluator: await loadPolicyEvaluator(deps.db, ctx, policyRequests(ctx)),
+    ctx, schema, evaluator,
     records: new Map(records.map((record) => [record.id, record])),
   }
   const proposals = page.flatMap((row) => {

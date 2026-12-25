@@ -214,6 +214,12 @@ export class StaticToolRegistry {
     this.allList = undefined
   }
 
+  listFor(exposure: ToolExposure): { tools: Tool[] } {
+    return exposure.kind === 'all'
+      ? (this.allList ??= { tools: this.descriptors })
+      : (this.singleLists.get(exposure.tool) ?? { tools: [] })
+  }
+
   attach(
     server: McpServer,
     invocation: ToolInvocationContext,
@@ -221,9 +227,7 @@ export class StaticToolRegistry {
     exposure: ToolExposure,
   ): void {
     server.server.registerCapabilities({ tools: { listChanged: true } })
-    const listed = exposure.kind === 'all'
-      ? (this.allList ??= { tools: this.descriptors })
-      : (this.singleLists.get(exposure.tool) ?? { tools: [] })
+    const listed = this.listFor(exposure)
     server.server.setRequestHandler(ListToolsRequestSchema, () => listed)
     server.server.setRequestHandler(MrtrCallToolRequestSchema, async (request, extra) => {
       const tool = this.toolsByName.get(request.params.name)

@@ -1,5 +1,4 @@
 import {
-  loadSchema,
   timeline as engineTimeline,
   type TimelineInput as EngineTimelineInput,
   type TimelineKind as EngineTimelineKind,
@@ -16,6 +15,7 @@ import {
 } from '@deepcrm/schemas'
 
 import type { AppDeps } from '../deps.js'
+import { loadRequestSchema } from './context.js'
 import { buildHistoryAccess } from './record-history.js'
 import { recordBoundary } from './record-boundary.js'
 import {
@@ -126,10 +126,10 @@ export async function recordTimeline(
     const after = normalized.cursor === undefined
       ? undefined
       : codec.open(normalized.cursor, binding)
-    const schema = await loadSchema(deps.db, ctx.tenant)
-    const historyAccess = await buildHistoryAccess(
-      deps, ctx, 'crm_record_timeline', normalized.id,
-    )
+    const [schema, historyAccess] = await Promise.all([
+      loadRequestSchema(deps, ctx),
+      buildHistoryAccess(deps, ctx, 'crm_record_timeline', normalized.id),
+    ])
     const engineInput: EngineTimelineInput = {
       hops: normalized.hops,
       ...(normalized.relationTypes === undefined

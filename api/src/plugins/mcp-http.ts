@@ -9,7 +9,9 @@ import { ServiceError, type ActorContext, type Principal } from '@deepcrm/schema
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import type { AppDeps } from '../deps.js'
 import type { Env } from '../env.js'
-import { buildMcpServer, installTransportResultWrapper } from '../mcp/server.js'
+import {
+  buildMcpServer, installTransportResultWrapper, renderToolsListSse,
+} from '../mcp/server.js'
 import type { ToolExposure } from '../mcp/tools/register.js'
 import { buildActorContext, buildActorContextFromResolution } from '../services/context.js'
 import { resolveCachedDelegatedAndRecordSeen } from '../services/tenancy.js'
@@ -105,6 +107,25 @@ async function auditAuthFailure(
     ipAddress: request.ip,
     userAgent: userAgent(request),
   }))
+}
+
+function toolsListFastId(request: FastifyRequest): string | number | null {
+  const body = request.body
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) return null
+  const record = body as Record<string, unknown>
+  if (record['jsonrpc'] !== '2.0' || record['method'] !== 'tools/list') return null
+  const id = record['id']
+  if (typeof id !== 'string' && typeof id !== 'number') return null
+  const accept = request.headers.accept ?? ''
+  const contentType = request.headers['content-type'] ?? ''
+  if (
+    !contentType.includes('application/json')
+    || !accept.includes('application/json')
+    || !accept.includes('text/event-stream')
+  ) {
+    return null
+  }
+  return id
 }
 
 function toolExposure(principal: Principal): ToolExposure {
@@ -217,7 +238,18 @@ async function handleMcp(
     }
     throw error
   }
-  const server = buildMcpServer(ctx, deps, toolExposure(principal))
+  const exposure = toolExposure(principal)
+  const fastToolsListId = toolsListFastId(request)
+  if (fastToolsListId !== null) {
+    await reply
+      .code(200)
+      .header('content-type', 'text/event-stream')
+      .header('cache-control', 'no-cache')
+      .header('connection', 'keep-alive')
+      .send(renderToolsListSse(exposure, deps.version, fastToolsListId))
+    return
+  }
+  const server = buildMcpServer(ctx, deps, exposure)
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined })
   installTransportResultWrapper(transport, deps.version)
   try {

@@ -9,14 +9,21 @@ type CurrentRecord = {
   visibility: 'team' | 'users' | 'private'
 }
 
+export type WriteGuardPolicy = {
+  rejectedOrigins: readonly string[]
+  requireOrigin: boolean
+  teamVisibilityOnlyApps: readonly string[]
+}
+
 export async function enforceWriteGuard(
   tx: RecordTx,
   ctx: ActorContext,
   input: RecordMetadataInput,
   current: CurrentRecord | null,
   originRequired: boolean,
+  preloadedGuard?: WriteGuardPolicy,
 ): Promise<void> {
-  const guard = await tx.team.findUnique({
+  const guard = preloadedGuard ?? await tx.team.findUnique({
     where: { id: ctx.tenant.teamId },
     select: { rejectedOrigins: true, requireOrigin: true, teamVisibilityOnlyApps: true },
   })

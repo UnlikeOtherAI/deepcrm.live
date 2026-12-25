@@ -53,11 +53,15 @@ export async function findMatches(
 
   for (const rule of rules) {
     if (rule.method === 'fuzzy') {
+      if (source.displayName.trim().length === 0) continue
       const threshold = rule.threshold ?? 1
+      // validateMatchingRule guarantees threshold >= 0.5, which is always >= pg_trgm's default 0.3,
+      // so `r.display_name % ...` safely enables the records_display_name_trgm GIN index.
       const rows = await tx.$queryRaw<Row[]>`
         SELECT r.id, similarity(r.display_name, ${source.displayName})::double precision AS score
         FROM records r
         WHERE ${accessSql} AND r.id <> ${input.recordId}::uuid
+          AND r.display_name % ${source.displayName}
           AND similarity(r.display_name, ${source.displayName}) >= ${threshold}
         ORDER BY similarity(r.display_name, ${source.displayName}) DESC, r.id ASC LIMIT 20
       `

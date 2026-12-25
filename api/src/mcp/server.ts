@@ -166,6 +166,28 @@ function buildStaticToolRegistry(): StaticToolRegistry {
 }
 
 const staticTools = buildStaticToolRegistry()
+const toolsListPrefixCache = new Map<string, string>()
+
+/**
+ * Pre-serializes the decorated `tools/list` JSON-RPC SSE frame prefix once per
+ * `(exposure, version)` so stateless HTTP `tools/list` requests avoid building
+ * a per-request `McpServer`, `StreamableHTTPServerTransport`, and re-stringifying
+ * the ~75 KB tool catalog on every call.
+ */
+export function renderToolsListSse(
+  exposure: ToolExposure,
+  version: string,
+  id: string | number,
+): string {
+  const key = exposure.kind === 'all' ? `all:${version}` : `only:${exposure.tool}:${version}`
+  let prefix = toolsListPrefixCache.get(key)
+  if (prefix === undefined) {
+    const decorated = decorateResult(staticTools.listFor(exposure), version, true, true)
+    prefix = `event: message\ndata: {"result":${JSON.stringify(decorated)},"jsonrpc":"2.0","id":`
+    if (toolsListPrefixCache.size < 256) toolsListPrefixCache.set(key, prefix)
+  }
+  return `${prefix}${JSON.stringify(id)}}\n\n`
+}
 
 export function buildMcpServer(
   ctx: ActorContext,

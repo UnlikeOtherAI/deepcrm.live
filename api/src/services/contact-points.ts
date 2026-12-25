@@ -6,7 +6,6 @@ import {
   contactKey,
   contactPointRows,
   liveRecord,
-  loadSchema,
   lockLinkTopology,
   type ContactPointRow,
   type JsonValue,
@@ -28,6 +27,7 @@ import {
 } from '@deepcrm/schemas'
 
 import type { AppDeps } from '../deps.js'
+import { loadRequestSchema } from './context.js'
 import { loadPolicyEvaluator, type PolicyEvaluator, type PolicyRequest, type PolicyScopeRef } from './policy.js'
 import { recordBoundary } from './record-boundary.js'
 import { enqueueRecordMutationEffects } from './record-mutation-effects.js'
@@ -104,8 +104,10 @@ async function view(
   db: ReadDb, ctx: ActorContext, objectType: LoadedObjectType, recordId: string, scopes: PolicyScopeRef[],
   evaluator: PolicyEvaluator, only?: LoadedAttribute,
 ) {
-  const record = await liveRecord(db, ctx, recordId)
-  const rows = await contactPointRows(db, ctx.tenant, recordId)
+  const [record, rows] = await Promise.all([
+    liveRecord(db, ctx, recordId),
+    contactPointRows(db, ctx.tenant, recordId),
+  ])
   const attributes: ContactPointAttribute[] = []
   const redacted: string[] = []
   for (const attribute of only === undefined ? contactAttributes(objectType) : [only]) {
@@ -129,24 +131,28 @@ export async function getContactPoints(
   deps: AppDeps, ctx: ActorContext, input: CrmContactPointsGetInput,
 ): Promise<CrmContactPointsGetOutput> {
   requireOnBehalfOf(ctx)
-  const visible = await requireVisibleRecord(deps.db, ctx, input.record_id)
-  const schema = await loadSchema(deps.db, ctx.tenant)
+  const team: PolicyScopeRef[] = [{ scope: 'team', id: ctx.tenant.teamId }]
+  const [visible, schema, evaluator] = await Promise.all([
+    requireVisibleRecord(deps.db, ctx, input.record_id),
+    loadRequestSchema(deps, ctx),
+    loadPolicyEvaluator(deps.db, ctx, [
+      recordPolicy('view', team), { resourceType: 'attribute', action: 'view', scopes: team },
+    ]),
+  ])
   const objectType = schema.objectTypesById.get(visible.objectTypeId)
   if (objectType === undefined) throw new ServiceError(ErrorCode.NOT_FOUND, 'Record not found')
   const scopes = recordScopes(ctx, visible)
-  const team: PolicyScopeRef[] = [{ scope: 'team', id: ctx.tenant.teamId }]
-  const evaluator = await loadPolicyEvaluator(deps.db, ctx, [
-    recordPolicy('view', team), { resourceType: 'attribute', action: 'view', scopes: team },
-  ])
   if (!allowed(evaluator, recordPolicy('view', scopes))) {
     throw new ServiceError(ErrorCode.POLICY_DENIED, 'Record is not readable by this caller', {
       resource: 'record', action: 'view',
     })
   }
-  const displayName = await deps.db.record.findFirst({
-    where: { ...tenantWhere(ctx.tenant), id: visible.id }, select: { displayName: true },
-  })
-  const read = await view(deps.db, ctx, objectType, visible.id, scopes, evaluator)
+  const [displayName, read] = await Promise.all([
+    deps.db.record.findFirst({
+      where: { ...tenantWhere(ctx.tenant), id: visible.id }, select: { displayName: true },
+    }),
+    view(deps.db, ctx, objectType, visible.id, scopes, evaluator),
+  ])
   return {
     record: {
       id: visible.id, object_type: objectType.slug, display_name: displayName?.displayName ?? '', version: read.version,
@@ -178,8 +184,16 @@ export async function setContactPoint(
   deps: AppDeps, ctx: ActorContext, input: CrmContactPointSetInput,
 ): Promise<CrmContactPointSetOutput> {
   requireOnBehalfOf(ctx)
-  const visible = await requireVisibleRecord(deps.db, ctx, input.record_id)
-  const schema = await loadSchema(deps.db, ctx.tenant)
+  const team: PolicyScopeRef[] = [{ scope: 'team', id: ctx.tenant.teamId }]
+  const [visible, schema, evaluator] = await Promise.all([
+    requireVisibleRecord(deps.db, ctx, input.record_id),
+    loadRequestSchema(deps, ctx),
+    loadPolicyEvaluator(deps.db, ctx, [
+      recordPolicy('edit', team),
+      { resourceType: 'attribute', action: 'view', scopes: team },
+      { resourceType: 'contact_point', action: 'edit', scopes: team },
+    ]),
+  ])
   const objectType = schema.objectTypesById.get(visible.objectTypeId)
   if (objectType === undefined) throw new ServiceError(ErrorCode.NOT_FOUND, 'Record not found')
   const attribute = contactAttribute(objectType, input.attribute)
@@ -187,8 +201,7 @@ export async function setContactPoint(
   const descriptor = { tool: TOOL, reason: input.reason, resourceId: visible.id }
   await authorizeRecordWrite(deps, ctx, descriptor, [
     recordPolicy('edit', scopes), attributeRequest(scopes, attribute), contactPointRequest(scopes, attribute),
-  ])
-  const evaluator = await loadPolicyEvaluator(deps.db, ctx, [attributeRequest(scopes, attribute)])
+  ], evaluator)
   return recordBoundary(deps.db, deps.ids, ctx, () => deps.db.$transaction(async (tx) => {
     await lockLinkTopology(tx, ctx.tenant.teamId)
     const result = await changeContactPoint(tx, ctx, schema, {

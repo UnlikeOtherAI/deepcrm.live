@@ -19,7 +19,7 @@ import {
 import { onBehalfOfUserId, ErrorCode, ServiceError, type ActorContext } from '@deepcrm/schemas'
 import type { AppDeps } from '../deps.js'
 import type { ApprovalConsumption } from './approvals.js'
-import { loadRequestSchema } from './context.js'
+import { getRequestWriteGuard, loadRequestSchema } from './context.js'
 import { loadPolicyEvaluator, type PolicyEvaluator, type PolicyRequest, type PolicyScopeRef } from './policy.js'
 import {
   asInlineLinkPolicyError,
@@ -210,7 +210,9 @@ async function createRecordOperation(
       async (tx) => {
         const inlineLinkAuthorizer = await inlineAuthorizer(tx, ctx, schema)
         const result = await engineCreateRecord(
-          tx, ctx, schema, { ...engineInput, reason, inlineLinkAuthorizer, policyHints }, deps.linkWriter,
+          tx, ctx, schema,
+          { ...engineInput, reason, inlineLinkAuthorizer, policyHints, writeGuard: getRequestWriteGuard(ctx) },
+          deps.linkWriter,
         )
         await integration.afterWrite(tx)
         return result
@@ -286,7 +288,10 @@ async function updateRecordOperation(
     return runWrite(deps, ctx, descriptor, authorization, null, schema, async (tx) => {
       const inlineLinkAuthorizer = await inlineAuthorizer(tx, ctx, schema)
       const result = await engineUpdateRecord(
-        tx, ctx, schema, { ...engineInput, reason, inlineLinkAuthorizer }, deps.linkWriter)
+        tx, ctx, schema,
+        { ...engineInput, reason, inlineLinkAuthorizer, writeGuard: getRequestWriteGuard(ctx) },
+        deps.linkWriter,
+      )
       await integration.afterWrite(tx)
       return result
     }, undefined, undefined, evaluator)
@@ -366,7 +371,8 @@ async function assertRecordOperation(
       async (tx) => {
         const inlineLinkAuthorizer = await inlineAuthorizer(tx, ctx, schema)
         const result = await engineAssertRecord(
-          tx, ctx, schema, { ...engineInput, reason, inlineLinkAuthorizer, policyHints },
+          tx, ctx, schema,
+          { ...engineInput, reason, inlineLinkAuthorizer, policyHints, writeGuard: getRequestWriteGuard(ctx) },
           deps.linkWriter, onResolved,
         )
         await integration.afterWrite(tx)

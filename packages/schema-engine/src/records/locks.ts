@@ -60,3 +60,28 @@ export async function lockTopologyAndRecords(
     SELECT pg_advisory_xact_lock(ns, hashtext(k)) FROM ordered
   `
 }
+
+/**
+ * Acquires a SHARED link topology lock first (allowing concurrent link-free updates
+ * on distinct records in the same team while still serializing against exclusive
+ * link/delete/restore operations), then exclusive sorted record locks in one round-trip.
+ */
+export async function lockTopologySharedAndRecords(
+  tx: RecordTx,
+  teamId: string,
+  recordIds: readonly string[],
+): Promise<void> {
+  const ordered = sorted(recordIds)
+  const keys = ordered.map((id) => `${teamId}:${id}`)
+  await tx.$executeRaw`
+    WITH topo AS MATERIALIZED (
+      SELECT pg_advisory_xact_lock_shared(${LINK_TOPOLOGY_LOCK_NAMESPACE}::integer, hashtext(${`${teamId}:topology`})) AS ok
+    ),
+    ordered AS MATERIALIZED (
+      SELECT k
+      FROM topo, unnest(${keys}::text[]) WITH ORDINALITY AS u(k, ord)
+      ORDER BY ord
+    )
+    SELECT pg_advisory_xact_lock(${RECORD_LOCK_NAMESPACE}::integer, hashtext(k)) FROM ordered
+  `
+}

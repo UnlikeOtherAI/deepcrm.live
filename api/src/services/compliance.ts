@@ -9,6 +9,7 @@ import { suppressionHash } from '@deepcrm/schema-engine'
 import { onBehalfOfUserId, ErrorCode, ServiceError, type ActorContext } from '@deepcrm/schemas'
 
 import type { AppDeps } from '../deps.js'
+import { clearRequestWriteGuard } from './context.js'
 import type { ApprovalConsumption } from './approvals.js'
 import { checkPolicy } from './policy.js'
 
@@ -187,6 +188,7 @@ export async function setWriteGuard(
       select: { rejectedOrigins: true, requireOrigin: true, teamVisibilityOnlyApps: true },
     })
     const output = present(updated)
+    clearRequestWriteGuard(ctx)
     await deps.writeAudit(tx, {
       organizationId: ctx.tenant.organizationId,
       teamId: ctx.tenant.teamId,

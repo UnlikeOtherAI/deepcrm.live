@@ -1,0 +1,1 @@
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "records_active_created_id_idx" ON "records" ("organization_id", "team_id", "object_type_id", "created_at" DESC NULLS LAST, "id" DESC) WHERE "deleted_at" IS NULL AND "merged_into_id" IS NULL AND "erased_at" IS NULL;

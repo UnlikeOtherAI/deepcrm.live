@@ -1127,8 +1127,19 @@ model AuditLog {
 
   @@index([organizationId, createdAt(sort: Desc)])
   @@index([organizationId, prevHash])
+  @@index([organizationId, entryHash])
   @@index([organizationId, resourceType, resourceId])
   @@map("audit_logs")
+}
+
+/// Maintained by AFTER INSERT trigger on audit_logs; writeAudit verifies the
+/// cached head still exists and has no child, falling back to a full head scan
+/// if audit rows were manually pruned or altered.
+model AuditChainHead {
+  chainKey  String @id @map("chain_key")
+  entryHash String @map("entry_hash")
+
+  @@map("audit_chain_heads")
 }
 
 // ───────────────────────── jobs, webhooks, idempotency ─────────────────────────

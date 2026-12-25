@@ -1,9 +1,10 @@
-import { loadSchema, type LoadedSchema } from '@deepcrm/schema-engine'
+import { loadSchema, type LoadedSchema, type WriteGuardPolicy } from '@deepcrm/schema-engine'
 import { subjectActorId, type ActorContext, type Principal } from '@deepcrm/schemas'
 import type { AppDeps } from '../deps.js'
 import { resolveTenant, type TenantResolution } from './tenancy.js'
 
 const requestSchemaVersions = new WeakMap<ActorContext, number>()
+const requestWriteGuards = new WeakMap<ActorContext, WriteGuardPolicy>()
 
 export function getRequestSchemaVersion(ctx: ActorContext): number | undefined {
   return requestSchemaVersions.get(ctx)
@@ -11,6 +12,14 @@ export function getRequestSchemaVersion(ctx: ActorContext): number | undefined {
 
 export function clearRequestSchemaVersion(ctx: ActorContext): void {
   requestSchemaVersions.delete(ctx)
+}
+
+export function getRequestWriteGuard(ctx: ActorContext): WriteGuardPolicy | undefined {
+  return requestWriteGuards.get(ctx)
+}
+
+export function clearRequestWriteGuard(ctx: ActorContext): void {
+  requestWriteGuards.delete(ctx)
 }
 
 export function loadRequestSchema(
@@ -64,6 +73,7 @@ export function buildActorContextFromResolution(
     }
   }
   requestSchemaVersions.set(ctx, tenant.schemaVersion)
+  if (tenant.writeGuard !== undefined) requestWriteGuards.set(ctx, tenant.writeGuard)
   return ctx
 }
 

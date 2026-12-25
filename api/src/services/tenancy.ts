@@ -1,6 +1,6 @@
 import { writeAudit, type TenantRef } from '@deepcrm/db'
 import { enqueue } from '@deepcrm/queue'
-import { applyTemplateBatch, type TemplateAdded } from '@deepcrm/schema-engine'
+import { applyTemplateBatch, type TemplateAdded, type WriteGuardPolicy } from '@deepcrm/schema-engine'
 import {
   ErrorCode, ServiceError, type DelegatedPrincipal, type Principal, type SubjectPrincipal,
 } from '@deepcrm/schemas'
@@ -25,6 +25,7 @@ export type TenantResolution = {
   teamId: string
   schemaVersion: number
   policyVersion: number
+  writeGuard?: WriteGuardPolicy
 }
 
 const tenantCache = new Map<string, CachedTenantIds>()
@@ -54,21 +55,47 @@ function cacheTenant(key: string, ids: Omit<CachedTenantIds, 'expiresAt'>): void
   }
 }
 
+const TEAM_RESOLUTION_SELECT = {
+  id: true,
+  organizationId: true,
+  schemaVersion: true,
+  policyVersion: true,
+  rejectedOrigins: true,
+  requireOrigin: true,
+  teamVisibilityOnlyApps: true,
+} as const
+
+function toTenantResolution(team: {
+  id: string
+  organizationId: string
+  schemaVersion: number
+  policyVersion: number
+  rejectedOrigins: string[]
+  requireOrigin: boolean
+  teamVisibilityOnlyApps: string[]
+}): TenantResolution {
+  return {
+    organizationId: team.organizationId,
+    teamId: team.id,
+    schemaVersion: team.schemaVersion,
+    policyVersion: team.policyVersion,
+    writeGuard: {
+      rejectedOrigins: team.rejectedOrigins,
+      requireOrigin: team.requireOrigin,
+      teamVisibilityOnlyApps: team.teamVisibilityOnlyApps,
+    },
+  }
+}
+
 async function readCurrentVersions(
   deps: AppDeps,
   cached: CachedTenantIds,
 ): Promise<TenantResolution | null> {
   const team = await deps.db.team.findFirst({
     where: { id: cached.teamId, organizationId: cached.organizationId },
-    select: { id: true, organizationId: true, schemaVersion: true, policyVersion: true },
+    select: TEAM_RESOLUTION_SELECT,
   })
-  if (team === null) return null
-  return {
-    organizationId: team.organizationId,
-    teamId: team.id,
-    schemaVersion: team.schemaVersion,
-    policyVersion: team.policyVersion,
-  }
+  return team === null ? null : toTenantResolution(team)
 }
 
 /**
@@ -83,7 +110,7 @@ async function resolveExistingTenant(
   const team = await deps.db.team.findUnique({
     where: { externalTeamId: principal.uoaTeamId },
     select: {
-      id: true, organizationId: true, schemaVersion: true, policyVersion: true,
+      ...TEAM_RESOLUTION_SELECT,
       organization: { select: { externalOrgId: true } },
     },
   })
@@ -91,12 +118,7 @@ async function resolveExistingTenant(
     throw new ServiceError(ErrorCode.TENANT_NOT_FOUND, 'No CRM workspace exists for this team')
   }
   cacheTenant(cacheKey(principal), { organizationId: team.organizationId, teamId: team.id })
-  return {
-    organizationId: team.organizationId,
-    teamId: team.id,
-    schemaVersion: team.schemaVersion,
-    policyVersion: team.policyVersion,
-  }
+  return toTenantResolution(team)
 }
 
 export async function resolveTenant(
@@ -146,6 +168,9 @@ export async function resolveCachedDelegatedAndRecordSeen(
       organizationId: string | null
       schemaVersion: number | null
       policyVersion: number | null
+      rejectedOrigins: string[] | null
+      requireOrigin: boolean | null
+      teamVisibilityOnlyApps: string[] | null
     }>>`
       WITH existing_tv AS (
         SELECT token_version
@@ -170,7 +195,8 @@ export async function resolveCachedDelegatedAndRecordSeen(
         ) AS ok
       ),
       team_row AS (
-        SELECT t.id, t.organization_id, t.schema_version, t.policy_version
+        SELECT t.id, t.organization_id, t.schema_version, t.policy_version,
+               t.rejected_origins, t.require_origin, t.team_visibility_only_apps
         FROM teams t, tv_ok
         WHERE tv_ok.ok AND t.id = ${cached.teamId}::uuid AND t.organization_id = ${cached.organizationId}::uuid
       ),
@@ -222,7 +248,10 @@ export async function resolveCachedDelegatedAndRecordSeen(
         t.id AS "teamId",
         t.organization_id AS "organizationId",
         t.schema_version AS "schemaVersion",
-        t.policy_version AS "policyVersion"
+        t.policy_version AS "policyVersion",
+        t.rejected_origins AS "rejectedOrigins",
+        t.require_origin AS "requireOrigin",
+        t.team_visibility_only_apps AS "teamVisibilityOnlyApps"
       FROM tv_ok
       LEFT JOIN team_row t ON true
     `
@@ -237,14 +266,32 @@ export async function resolveCachedDelegatedAndRecordSeen(
         organizationId: row.organizationId,
         schemaVersion: row.schemaVersion,
         policyVersion: row.policyVersion,
+        ...(row.rejectedOrigins !== null && row.requireOrigin !== null && row.teamVisibilityOnlyApps !== null
+          ? {
+            writeGuard: {
+              rejectedOrigins: row.rejectedOrigins,
+              requireOrigin: row.requireOrigin,
+              teamVisibilityOnlyApps: row.teamVisibilityOnlyApps,
+            },
+          }
+          : {}),
       }
     }
     tenantCache.delete(key)
     return null
   }
-  const rows = await deps.db.$queryRaw<Array<TenantResolution>>`
+  const rows = await deps.db.$queryRaw<Array<{
+    teamId: string
+    organizationId: string
+    schemaVersion: number
+    policyVersion: number
+    rejectedOrigins: string[]
+    requireOrigin: boolean
+    teamVisibilityOnlyApps: string[]
+  }>>`
     WITH team_row AS (
-      SELECT id, organization_id, schema_version, policy_version
+      SELECT id, organization_id, schema_version, policy_version,
+             rejected_origins, require_origin, team_visibility_only_apps
       FROM teams
       WHERE id = ${cached.teamId}::uuid AND organization_id = ${cached.organizationId}::uuid
     ),
@@ -295,11 +342,26 @@ export async function resolveCachedDelegatedAndRecordSeen(
       id AS "teamId",
       organization_id AS "organizationId",
       schema_version AS "schemaVersion",
-      policy_version AS "policyVersion"
+      policy_version AS "policyVersion",
+      rejected_origins AS "rejectedOrigins",
+      require_origin AS "requireOrigin",
+      team_visibility_only_apps AS "teamVisibilityOnlyApps"
     FROM team_row
   `
   const current = rows[0]
-  if (current !== undefined) return current
+  if (current !== undefined) {
+    return {
+      teamId: current.teamId,
+      organizationId: current.organizationId,
+      schemaVersion: current.schemaVersion,
+      policyVersion: current.policyVersion,
+      writeGuard: {
+        rejectedOrigins: current.rejectedOrigins,
+        requireOrigin: current.requireOrigin,
+        teamVisibilityOnlyApps: current.teamVisibilityOnlyApps,
+      },
+    }
+  }
   tenantCache.delete(key)
   return null
 }
@@ -324,7 +386,7 @@ async function provisionTenant(
     })
     const existingTeam = await tx.team.findUnique({
       where: { externalTeamId: principal.uoaTeamId },
-      select: { id: true, organizationId: true, schemaVersion: true, policyVersion: true },
+      select: TEAM_RESOLUTION_SELECT,
     })
     if (existingTeam !== null) {
       if (existingTeam.organizationId !== organization.id) {
@@ -380,7 +442,7 @@ async function provisionTenant(
         policyVersion: { increment: policy.seeded ? 1 : 0 },
         schemaVersion: { increment: totalAdded(template.added) === 0 ? 0 : 1 },
       },
-      select: { id: true, organizationId: true, schemaVersion: true, policyVersion: true },
+      select: TEAM_RESOLUTION_SELECT,
     })
     await writeAudit(tx, {
       organizationId: tenant.organizationId,
@@ -409,10 +471,5 @@ async function provisionTenant(
   }
   const team = resolved.team
   cacheTenant(key, { organizationId: team.organizationId, teamId: team.id })
-  return {
-    organizationId: team.organizationId,
-    teamId: team.id,
-    schemaVersion: team.schemaVersion,
-    policyVersion: team.policyVersion,
-  }
+  return toTenantResolution(team)
 }

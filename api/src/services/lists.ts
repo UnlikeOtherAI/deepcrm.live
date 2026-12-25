@@ -458,8 +458,10 @@ export async function listEntries(
         resourceType: 'attribute' as const, action: 'view' as const,
         scopes: scopes(ctx, { scope: 'list', id: list.id }), sensitivity: attribute.sensitivity,
       }))
-    const evaluator = await loadPolicyEvaluator(deps.db, ctx, requests)
-    const batch = await getManyRecords(deps, ctx, page.map((row) => row.recordId))
+    const [evaluator, batch] = await Promise.all([
+      loadPolicyEvaluator(deps.db, ctx, requests),
+      getManyRecords(deps, ctx, page.map((row) => row.recordId), { schema }),
+    ])
     const records = new Map<string, RecordOut>(batch.records.map((record) => [record.id, record]))
     const entries = page.flatMap((row) => {
       const record = records.get(row.recordId)

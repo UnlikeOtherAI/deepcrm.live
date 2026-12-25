@@ -5,6 +5,7 @@ export { assertRecord, createRecord, deleteRecord, restoreRecord, updateRecord }
 export { diffChanges, writeChanges } from './changes.js'
 export { recordAt, recordChangesByIds, recordHistory } from './history.js'
 export { lockKeys, lockLinkTopology, lockRecords } from './locks.js'
+export type { WriteGuardPolicy } from './write-guard.js'
 export {
   attributeReadAccess,
   canSee,

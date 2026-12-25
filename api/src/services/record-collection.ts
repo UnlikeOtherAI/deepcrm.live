@@ -1,4 +1,4 @@
-import { projectLinksIntoData, type QueryRecord } from '@deepcrm/schema-engine'
+import { projectLinksIntoData, type LoadedSchema, type QueryRecord } from '@deepcrm/schema-engine'
 import { ErrorCode, ServiceError, type ActorContext } from '@deepcrm/schemas'
 
 import type { AppDeps } from '../deps.js'
@@ -30,6 +30,7 @@ export async function getManyRecords(
   deps: AppDeps,
   ctx: ActorContext,
   ids: readonly string[],
+  preloaded?: { schema?: LoadedSchema },
 ): Promise<RecordsGetManyResult> {
   return recordBoundary(deps.db, deps.ids, ctx, async () => {
     if (ids.length === 0) return { records: [], missing: [] }
@@ -60,7 +61,7 @@ export async function getManyRecords(
           updatedAt: true,
         },
       }),
-      loadRequestSchema(deps, ctx),
+      preloaded?.schema !== undefined ? Promise.resolve(preloaded.schema) : loadRequestSchema(deps, ctx),
       loadPolicyEvaluator(deps.db, ctx, [
         { resourceType: 'record', action: 'view', scopes: teamScopes },
         { resourceType: 'attribute', action: 'view', scopes: teamScopes },

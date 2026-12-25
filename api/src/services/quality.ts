@@ -1,8 +1,8 @@
 import {
-  loadSchema,
   reportDataQuality,
   type DataQualityReport as EngineDataQualityReport,
   type LoadedObjectType,
+  type LoadedSchema,
 } from '@deepcrm/schema-engine'
 import {
   CrmDataQuality,
@@ -13,6 +13,7 @@ import {
 } from '@deepcrm/schemas'
 
 import type { AppDeps } from '../deps.js'
+import { loadRequestSchema } from './context.js'
 import { recordBoundary } from './record-boundary.js'
 
 export type DataQualityInput = {
@@ -43,7 +44,7 @@ function invalid(message: string): never {
 }
 
 function selectedObjectTypes(
-  schema: Awaited<ReturnType<typeof loadSchema>>,
+  schema: LoadedSchema,
   objectType: string | undefined,
 ): LoadedObjectType[] {
   if (objectType === undefined) {
@@ -86,7 +87,7 @@ export async function dataQualityReport(
       stale_days: input.staleDays,
     })
     if (!parsed.success) invalid(parsed.error.issues[0]?.message ?? 'Invalid data-quality arguments')
-    const schema = await loadSchema(deps.db, ctx.tenant)
+    const schema = await loadRequestSchema(deps, ctx)
     const objectTypes = selectedObjectTypes(schema, parsed.data.object_type)
     const result = await reportDataQuality(
       deps.db, ctx, schema, objectTypes, parsed.data.stale_days,

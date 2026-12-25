@@ -39,12 +39,29 @@ export async function writeAudit(tx: AuditTx, entry: AuditEntryInput): Promise<A
 }
 
 async function writeAuditQueued(tx: AuditTx, entry: AuditEntryInput): Promise<AuditLog> {
-  await tx.$executeRaw`SELECT pg_advisory_xact_lock(5, hashtext(${entry.organizationId ?? 'auth:null'}))`
+  const chainKey = entry.organizationId ?? 'auth:null'
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(5, hashtext(${chainKey}))`
   const previous = entry.organizationId === null
     ? await tx.$queryRaw<Array<{ entry_hash: string }>>`
+        WITH fast AS (
+          SELECT h.entry_hash
+          FROM audit_chain_heads h
+          WHERE h.chain_key = ${chainKey}
+            AND EXISTS (
+              SELECT 1 FROM audit_logs a
+              WHERE a.organization_id IS NULL AND a.entry_hash = h.entry_hash
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM audit_logs c
+              WHERE c.organization_id IS NULL AND c.prev_hash = h.entry_hash
+            )
+        )
+        SELECT entry_hash FROM fast
+        UNION ALL
         SELECT current.entry_hash
         FROM audit_logs current
-        WHERE current.organization_id IS NULL
+        WHERE NOT EXISTS (SELECT 1 FROM fast)
+          AND current.organization_id IS NULL
           AND current.entry_hash IS NOT NULL
           AND NOT EXISTS (
             SELECT 1
@@ -54,9 +71,25 @@ async function writeAuditQueued(tx: AuditTx, entry: AuditEntryInput): Promise<Au
           )
       `
     : await tx.$queryRaw<Array<{ entry_hash: string }>>`
+        WITH fast AS (
+          SELECT h.entry_hash
+          FROM audit_chain_heads h
+          WHERE h.chain_key = ${chainKey}
+            AND EXISTS (
+              SELECT 1 FROM audit_logs a
+              WHERE a.organization_id = ${entry.organizationId}::uuid AND a.entry_hash = h.entry_hash
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM audit_logs c
+              WHERE c.organization_id = ${entry.organizationId}::uuid AND c.prev_hash = h.entry_hash
+            )
+        )
+        SELECT entry_hash FROM fast
+        UNION ALL
         SELECT current.entry_hash
         FROM audit_logs current
-        WHERE current.organization_id = ${entry.organizationId}::uuid
+        WHERE NOT EXISTS (SELECT 1 FROM fast)
+          AND current.organization_id = ${entry.organizationId}::uuid
           AND current.entry_hash IS NOT NULL
           AND NOT EXISTS (
             SELECT 1

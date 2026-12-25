@@ -1,10 +1,11 @@
 import { tenantWhere } from '@deepcrm/db'
-import { ErrorCode, RecordOut as RecordOutSchema, ServiceError, type ActorContext } from '@deepcrm/schemas'
+import { ErrorCode, ServiceError, type ActorContext } from '@deepcrm/schemas'
 import type { Db } from '@deepcrm/db'
 import type { LoadedSchema, QueryRecord, RecordTx, RecordWriteResult } from '@deepcrm/schema-engine'
 
 import { asQueryRecord, presentRecord } from './record-read.js'
 import { loadPolicyEvaluator, type PolicyEvaluator } from './policy.js'
+import type { RecordOut } from './redact.js'
 
 export async function presentWriteRecord(
   tx: RecordTx & Pick<Db, 'policyRule'>,
@@ -13,7 +14,7 @@ export async function presentWriteRecord(
   recordId: string,
   written?: RecordWriteResult['record'],
   preloadedEvaluator?: PolicyEvaluator,
-): Promise<ReturnType<typeof RecordOutSchema.parse>> {
+): Promise<RecordOut> {
   let record: QueryRecord
   if (written !== undefined) {
     record = {
@@ -52,5 +53,5 @@ export async function presentWriteRecord(
     { resourceType: 'record', action: 'view', scopes },
     { resourceType: 'attribute', action: 'view', scopes: [{ scope: 'team', id: ctx.tenant.teamId }] },
   ])
-  return RecordOutSchema.parse(presentRecord(ctx, schema, record, evaluator))
+  return presentRecord(ctx, schema, record, evaluator)
 }

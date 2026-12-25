@@ -147,22 +147,22 @@ export async function hybridSearch(
   embedder: Embedder,
 ): Promise<SearchHit[]> {
   const queryVector = await vector(tx, scope, { query }, embedder)
+  const accessSql = access(scope)
   const rows = await tx.$queryRaw<RawHit[]>(Prisma.sql`
-    WITH eligible AS (${searchQuery({
-      scope,
-      select: Prisma.sql`s.record_id, s.tsv, s.embedding, s.embedding_model`,
-    })}), keyword AS (
-      SELECT record_id, row_number() OVER (
-        ORDER BY ts_rank(tsv, plainto_tsquery('simple', ${query})) DESC, record_id
+    WITH keyword AS (
+      SELECT r.id AS record_id, row_number() OVER (
+        ORDER BY ts_rank(s.tsv, plainto_tsquery('simple', ${query})) DESC, r.id
       ) AS rank
-      FROM eligible WHERE tsv @@ plainto_tsquery('simple', ${query})
-      ORDER BY ts_rank(tsv, plainto_tsquery('simple', ${query})) DESC, record_id LIMIT 50
+      FROM record_search s JOIN records r ON r.id = s.record_id
+      WHERE (${accessSql}) AND s.tsv @@ plainto_tsquery('simple', ${query})
+      ORDER BY ts_rank(s.tsv, plainto_tsquery('simple', ${query})) DESC, r.id LIMIT 50
     ), semantic AS (
-      SELECT record_id, row_number() OVER (
-        ORDER BY embedding <=> ${queryVector}::vector, record_id
+      SELECT r.id AS record_id, row_number() OVER (
+        ORDER BY s.embedding <=> ${queryVector}::vector, r.id
       ) AS rank
-      FROM eligible WHERE embedding IS NOT NULL AND embedding_model = ${embedder.model}
-      ORDER BY embedding <=> ${queryVector}::vector, record_id LIMIT 50
+      FROM record_search s JOIN records r ON r.id = s.record_id
+      WHERE (${accessSql}) AND s.embedding IS NOT NULL AND s.embedding_model = ${embedder.model}
+      ORDER BY s.embedding <=> ${queryVector}::vector, r.id LIMIT 50
     ), fused AS (
       SELECT COALESCE(keyword.record_id, semantic.record_id) AS record_id,
         (COALESCE(1.0 / (60 + keyword.rank), 0) + COALESCE(1.0 / (60 + semantic.rank), 0))::float8 AS score,
