@@ -3,8 +3,8 @@ import { onBehalfOfUserId, ErrorCode, ServiceError, type ActorContext } from '@d
 import { type CreateRecordInput, type LoadedSchema, type UpdateRecordInput } from '@deepcrm/schema-engine'
 
 import type { AppDeps } from '../deps.js'
-import { checkPolicy } from './policy.js'
-import type { PolicyRequest, PolicyScopeRef } from './policy.js'
+import { loadPolicyEvaluator } from './policy.js'
+import type { PolicyEvaluator, PolicyRequest, PolicyScopeRef } from './policy.js'
 import type { VisibleRecord } from './record-visibility.js'
 
 type CommonWriteInput = { idempotencyKey?: string; reason?: string }
@@ -42,11 +42,13 @@ export async function writeRecordDeniedAudit(
 export async function authorizeRecordWrite(
   deps: AppDeps, ctx: ActorContext, descriptor: RecordAuditDescriptor,
   requests: readonly PolicyRequest[],
+  preloadedEvaluator?: PolicyEvaluator,
 ): Promise<void> {
-  const checked = await Promise.all(requests.map(async (request) => ({
+  const evaluator = preloadedEvaluator ?? await loadPolicyEvaluator(deps.db, ctx, requests)
+  const checked = requests.map((request) => ({
     request,
-    decision: await checkPolicy(deps.db, ctx, request),
-  })))
+    decision: evaluator.evaluate(request),
+  }))
   const hardDenied = checked.find(({ decision }) => !decision.allowed && !decision.requiresApproval)
   const rejected = hardDenied ?? checked.find(({ decision }) => (
     !decision.allowed || decision.requiresApproval

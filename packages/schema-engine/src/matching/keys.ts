@@ -118,27 +118,83 @@ export async function removeMatchingKeys(
   await tx.recordMatchLookupKey.deleteMany({ where })
 }
 
+export function matchingRulesNeedLinks(schema: LoadedSchema, objectType: LoadedObjectType): boolean {
+  if ((schema.backingRelationsByObjectTypeId.get(objectType.id)?.length ?? 0) === 0) return false
+  const attrs = schema.attributesByObjectTypeId.get(objectType.id)
+  if (attrs === undefined) return false
+  for (const rule of activeAndReplacement(schema, objectType.id)) {
+    for (const slug of rule.attributeSlugs) {
+      if (attrs.get(slug)?.type === 'record_reference') return true
+    }
+  }
+  return false
+}
+
+export function matchingInputsChanged(
+  schema: LoadedSchema,
+  objectType: LoadedObjectType,
+  before: Data,
+  after: Data,
+  beforeDisplayName: string,
+  afterDisplayName: string,
+): boolean {
+  const rules = activeAndReplacement(schema, objectType.id)
+  if (rules.length === 0) return false
+  for (const rule of rules) {
+    if (rule.method === 'fuzzy') {
+      if (beforeDisplayName !== afterDisplayName) return true
+      continue
+    }
+    for (const slug of rule.attributeSlugs) {
+      if (canonicalJson(before[slug] ?? null) !== canonicalJson(after[slug] ?? null)) return true
+    }
+  }
+  return false
+}
+
 export async function materializeMatchingKeys(
   tx: RecordTx,
   schema: LoadedSchema,
   objectType: LoadedObjectType,
   recordId: string,
   data: Data,
+  isNewRecord = false,
 ): Promise<void> {
-  await removeMatchingKeys(tx, { organizationId: objectType.organizationId, teamId: schema.teamId }, [recordId])
+  if (!isNewRecord) {
+    await removeMatchingKeys(tx, { organizationId: objectType.organizationId, teamId: schema.teamId }, [recordId])
+  }
   const rules = activeAndReplacement(schema, objectType.id).filter((rule) => rule.method !== 'fuzzy')
+  if (rules.length === 0) return
   const entries = rules.flatMap((rule) => matchingTuples(schema, objectType, rule, data).map((tuple) => ({
     rule, normalizedHash: matchingTupleHash(tuple),
   })))
+  if (entries.length === 0) return
   await lockKeys(tx, schema.teamId, entries.map((entry) => `match:${entry.rule.id}:${entry.normalizedHash}`))
-  for (const entry of entries) {
-    await tx.recordMatchLookupKey.create({
-      data: {
-        organizationId: objectType.organizationId, teamId: schema.teamId, matchingRuleId: entry.rule.id,
-        normalizedHash: entry.normalizedHash, recordId,
-      },
-    })
-    if (entry.rule.action !== 'block' || entry.rule.generation.state !== 'active') continue
+  await tx.recordMatchLookupKey.createMany({
+    data: entries.map((entry) => ({
+      organizationId: objectType.organizationId,
+      teamId: schema.teamId,
+      matchingRuleId: entry.rule.id,
+      normalizedHash: entry.normalizedHash,
+      recordId,
+    })),
+  })
+  const blockEntries = entries.filter(
+    (entry) => entry.rule.action === 'block' && entry.rule.generation.state === 'active',
+  )
+  if (blockEntries.length === 0) return
+  const inserted = await tx.recordMatchKey.createMany({
+    data: blockEntries.map((entry) => ({
+      organizationId: objectType.organizationId,
+      teamId: schema.teamId,
+      matchingRuleId: entry.rule.id,
+      normalizedHash: entry.normalizedHash,
+      recordId,
+    })),
+    skipDuplicates: true,
+  })
+  if (inserted.count === blockEntries.length) return
+  for (const entry of blockEntries) {
     const winner = await tx.recordMatchKey.findFirst({
       where: {
         ...tenantWhere({ organizationId: objectType.organizationId, teamId: schema.teamId }),
@@ -146,17 +202,11 @@ export async function materializeMatchingKeys(
       },
       select: { recordId: true },
     })
-    if (winner !== null) {
+    if (winner !== null && winner.recordId !== recordId) {
       throw new ServiceError(ErrorCode.DUPLICATE_FOUND, 'A matching record already exists', {
         attribute: entry.rule.attributeSlugs[0] ?? null, record_id: winner.recordId,
       })
     }
-    await tx.recordMatchKey.create({
-      data: {
-        organizationId: objectType.organizationId, teamId: schema.teamId, matchingRuleId: entry.rule.id,
-        normalizedHash: entry.normalizedHash, recordId,
-      },
-    })
   }
 }
 
@@ -180,17 +230,22 @@ export async function finalMatchingRecords(
   tenant: { organizationId: string; teamId: string },
   schema: LoadedSchema,
   recordIds: readonly string[],
+  options: { alreadyLockedTopology?: boolean } = {},
 ): Promise<readonly FinalMatchingRecord[]> {
   const ids = [...new Set(recordIds)].sort()
   if (ids.length === 0) return []
-  await lockLinkTopology(tx, tenant.teamId)
+  if (options.alreadyLockedTopology !== true) await lockLinkTopology(tx, tenant.teamId)
   await lockRecords(tx, tenant.teamId, ids)
   const records = await tx.record.findMany({
     where: { ...tenantWhere(tenant), id: { in: ids }, deletedAt: null, mergedIntoId: null },
     select: { id: true, objectTypeId: true, data: true, displayName: true },
     orderBy: { id: 'asc' },
   })
-  const links = await tx.recordLink.findMany({
+  const needsLinks = records.some((record) => {
+    const objectType = schema.objectTypesById.get(record.objectTypeId)
+    return objectType !== undefined && matchingRulesNeedLinks(schema, objectType)
+  })
+  const links = !needsLinks || records.length === 0 ? [] : await tx.recordLink.findMany({
     where: { ...tenantWhere(tenant), fromRecordId: { in: records.map((record) => record.id) }, activeUntil: null },
     select: { fromRecordId: true, relationTypeId: true, toRecordId: true, position: true },
   })
@@ -206,8 +261,10 @@ export async function finalMatchingRecords(
     if (objectType === undefined) throw conflict('matching_object_type_not_loaded')
     const stored = canonicalJsonValue(record.data)
     if (stored === null || Array.isArray(stored) || typeof stored !== 'object') throw conflict('stored_record_data_invalid')
-    const projected = projectLinksIntoData(schema, objectType.slug, byRecord.get(record.id) ?? [])
-    const data: Data = { ...stored, ...projected }
+    const projected = needsLinks
+      ? projectLinksIntoData(schema, objectType.slug, byRecord.get(record.id) ?? [])
+      : {}
+    const data: Data = Object.keys(projected).length === 0 ? stored : { ...stored, ...projected }
     final.push({ id: record.id, objectType, data, displayName: record.displayName })
   }
   return final
@@ -218,10 +275,24 @@ export async function refreshMatchingRecords(
   tenant: { organizationId: string; teamId: string },
   schema: LoadedSchema,
   touchedRecordIds: readonly string[],
+  options: {
+    alreadyLockedTopology?: boolean
+    isNewRecord?: boolean
+    preloadedRecords?: readonly FinalMatchingRecord[]
+  } = {},
 ): Promise<{ processed: number }> {
-  const records = await finalMatchingRecords(tx, tenant, schema, touchedRecordIds)
+  if (touchedRecordIds.length === 0) return { processed: 0 }
+  if (schema.matchingRules.length === 0 && schema.replacementMatchingRules.length === 0) {
+    if (options.isNewRecord === true) return { processed: 0 }
+    await removeMatchingKeys(tx, tenant, touchedRecordIds)
+    return { processed: 0 }
+  }
+  const records = options.preloadedRecords
+    ?? await finalMatchingRecords(tx, tenant, schema, touchedRecordIds, options)
   for (const record of records) {
-    await materializeMatchingKeys(tx, schema, record.objectType, record.id, record.data)
+    await materializeMatchingKeys(
+      tx, schema, record.objectType, record.id, record.data, options.isNewRecord === true,
+    )
   }
   return { processed: records.length }
 }

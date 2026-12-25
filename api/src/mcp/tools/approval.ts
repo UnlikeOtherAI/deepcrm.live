@@ -11,6 +11,7 @@ import {
   type ApprovalRequestInput,
 } from '../../services/approvals.js'
 import { inputRequired, readRequestState, type MrtrInput } from './input-required.js'
+import type { ToolExtra, ToolInvocationContext } from './register.js'
 
 export type ApprovalDescriptor<Args extends Record<string, unknown>> = {
   resourceType: PolicyResourceType
@@ -36,6 +37,75 @@ function approvalInput<Args extends Record<string, unknown>>(
   }
 }
 
+async function executeWithApproval<Shape extends z.ZodRawShape>(
+  deps: AppDeps,
+  ctx: ActorContext,
+  tool: string,
+  parser: z.ZodObject<Shape>,
+  descriptor: ApprovalDescriptor<z.output<z.ZodObject<Shape>>>,
+  args: z.output<z.ZodObject<Shape>>,
+  mrtr: MrtrInput,
+  run: (
+    args: z.output<z.ZodObject<Shape>>,
+    mrtr: MrtrInput,
+    approval?: ApprovalConsumption,
+  ) => Promise<CallToolResult>,
+): Promise<CallToolResult> {
+  if (mrtr.requestState !== undefined && mrtr.inputResponses !== undefined) {
+    if (mrtr.inputResponses.approval === undefined) return run(args, mrtr)
+    const state = readRequestState(mrtr.requestState, deps.secretBox)
+    if (state.approvalId === undefined) {
+      throw new ServiceError(ErrorCode.APPROVAL_REQUIRED, 'Approval is required', {
+        next: 'retry_with_approval',
+        detail: 'approval_state_invalid',
+      })
+    }
+    const approved = await prepareApproval(deps, ctx, {
+      tool,
+      args,
+      inputResponses: mrtr.inputResponses,
+      requestStatePayload: state,
+    })
+    return run(parser.parse(approved.args), {}, approved)
+  }
+  try {
+    return await run(args, mrtr)
+  } catch (error) {
+    if (!approvalError(error)) throw error
+    const challenge = await requireApproval(deps, ctx, approvalInput(tool, args, descriptor))
+    return inputRequired(challenge.inputRequests, challenge.requestStatePayload, deps.secretBox)
+  }
+}
+
+export function withStaticApproval<Shape extends z.ZodRawShape>(
+  tool: string,
+  shape: Shape,
+  descriptor: ApprovalDescriptor<z.output<z.ZodObject<Shape>>>,
+  run: (
+    args: z.output<z.ZodObject<Shape>>,
+    mrtr: MrtrInput,
+    invocation: ToolInvocationContext,
+    approval?: ApprovalConsumption,
+  ) => Promise<CallToolResult>,
+): (
+  args: z.output<z.ZodObject<Shape>>,
+  mrtr: MrtrInput,
+  extra: ToolExtra,
+  invocation: ToolInvocationContext,
+) => Promise<CallToolResult> {
+  const parser = z.object(shape).strict()
+  return (args, mrtr, _extra, invocation) => executeWithApproval(
+    invocation.deps,
+    invocation.ctx,
+    tool,
+    parser,
+    descriptor,
+    args,
+    mrtr,
+    (resolvedArgs, resolvedMrtr, approval) => run(resolvedArgs, resolvedMrtr, invocation, approval),
+  )
+}
+
 export function withApproval<Shape extends z.ZodRawShape>(
   deps: AppDeps,
   ctx: ActorContext,
@@ -49,30 +119,5 @@ export function withApproval<Shape extends z.ZodRawShape>(
   ) => Promise<CallToolResult>,
 ): (args: z.output<z.ZodObject<Shape>>, mrtr: MrtrInput) => Promise<CallToolResult> {
   const parser = z.object(shape).strict()
-  return async (args, mrtr) => {
-    if (mrtr.requestState !== undefined && mrtr.inputResponses !== undefined) {
-      if (mrtr.inputResponses.approval === undefined) return run(args, mrtr)
-      const state = readRequestState(mrtr.requestState, deps.secretBox)
-      if (state.approvalId === undefined) {
-        throw new ServiceError(ErrorCode.APPROVAL_REQUIRED, 'Approval is required', {
-          next: 'retry_with_approval',
-          detail: 'approval_state_invalid',
-        })
-      }
-      const approved = await prepareApproval(deps, ctx, {
-        tool,
-        args,
-        inputResponses: mrtr.inputResponses,
-        requestStatePayload: state,
-      })
-      return run(parser.parse(approved.args), {}, approved)
-    }
-    try {
-      return await run(args, mrtr)
-    } catch (error) {
-      if (!approvalError(error)) throw error
-      const challenge = await requireApproval(deps, ctx, approvalInput(tool, args, descriptor))
-      return inputRequired(challenge.inputRequests, challenge.requestStatePayload, deps.secretBox)
-    }
-  }
+  return (args, mrtr) => executeWithApproval(deps, ctx, tool, parser, descriptor, args, mrtr, run)
 }

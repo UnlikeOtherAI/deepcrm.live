@@ -42,6 +42,23 @@ function nextCursor(values: unknown, id: string): QueryCursorState {
   return { values: result, id }
 }
 
+export async function countQueryRecords(
+  tx: Pick<Db, '$queryRaw'>,
+  tenant: TenantRef,
+  ctx: ActorContext,
+  schema: LoadedSchema,
+  objectType: LoadedObjectType,
+  input: Omit<QueryInput, 'after' | 'limit' | 'includeTotal'>,
+): Promise<number> {
+  const compiled = compileQuery(tenant, ctx, schema, objectType, {
+    ...input,
+    limit: 1,
+    includeTotal: true,
+  })
+  const totalRows = await tx.$queryRaw<Array<{ total: number }>>(compiled.countSql)
+  return totalRows[0]?.total ?? 0
+}
+
 export async function queryRecords(
   tx: QueryTx,
   tenant: TenantRef,
@@ -52,9 +69,15 @@ export async function queryRecords(
 ): Promise<QueryPage> {
   const compiled = compileQuery(tenant, ctx, schema, objectType, input)
   const limit = input.limit ?? 50
-  const rows = await tx.$queryRaw<QueryRow[]>(compiled.sql)
+  const [rows, totalRows] = input.includeTotal
+    ? await Promise.all([
+      tx.$queryRaw<QueryRow[]>(compiled.sql),
+      tx.$queryRaw<Array<{ total: number }>>(compiled.countSql),
+    ])
+    : [await tx.$queryRaw<QueryRow[]>(compiled.sql), []]
   const page = rows.slice(0, limit)
-  const links = page.length === 0 ? [] : await tx.recordLink.findMany({
+  const hasBackingRelations = (schema.backingRelationsByObjectTypeId.get(objectType.id)?.length ?? 0) > 0
+  const links = !hasBackingRelations || page.length === 0 ? [] : await tx.recordLink.findMany({
     where: {
       organizationId: tenant.organizationId,
       teamId: tenant.teamId,
@@ -65,19 +88,21 @@ export async function queryRecords(
   })
   const linksByRecord = new Map<string, typeof links>()
   for (const link of links) {
-    linksByRecord.set(link.fromRecordId, [...(linksByRecord.get(link.fromRecordId) ?? []), link])
+    let bucket = linksByRecord.get(link.fromRecordId)
+    if (bucket === undefined) {
+      bucket = []
+      linksByRecord.set(link.fromRecordId, bucket)
+    }
+    bucket.push(link)
   }
-  const records = page.map(({ cursorValues: _cursorValues, ...record }) => ({
-    ...record,
-    data: {
-      ...record.data,
-      ...projectLinksIntoData(schema, objectType.slug, linksByRecord.get(record.id) ?? []),
-    },
-  }))
+  const records = page.map(({ cursorValues: _cursorValues, ...record }) => {
+    if (!hasBackingRelations) return record
+    const projected = projectLinksIntoData(schema, objectType.slug, linksByRecord.get(record.id) ?? [])
+    return Object.keys(projected).length === 0
+      ? record
+      : { ...record, data: { ...record.data, ...projected } }
+  })
   const nextRow = rows.at(limit)
-  const totalRows = input.includeTotal
-    ? await tx.$queryRaw<Array<{ total: number }>>(compiled.countSql)
-    : []
   return {
     records,
     next: nextRow === undefined ? null : nextCursor(page.at(-1)?.cursorValues, page.at(-1)?.id ?? ''),

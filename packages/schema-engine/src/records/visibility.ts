@@ -3,13 +3,21 @@ import { ErrorCode, ServiceError, type ActorContext } from '@deepcrm/schemas'
 
 import type { LoadedAttribute, LoadedObjectType } from '../schema/load.js'
 
-type RuleAlias = 'p' | 'higher' | 'tied'
-type BindingAlias = 'b' | 'hb' | 'tb'
-
 export type VisibilityRecord = {
   visibility: 'team' | 'users' | 'private'
   createdOnBehalfOf: string | null
   visibilityGrants: readonly { uoaUserId: string }[]
+}
+
+/**
+ * Live-loaded policy hints for a single request when the caller already ran
+ * `loadPolicyEvaluator` and proved no `scope = 'record'` rule binds the actor.
+ * Eliminates redundant correlated subqueries per row while preserving exact
+ * semantics whenever a record-scoped rule exists (hint omitted).
+ */
+export type QueryPolicyHints = {
+  recordViewAllowed?: boolean
+  attributeViewAllowedBySensitivity?: ReadonlyMap<LoadedAttribute['sensitivity'], boolean>
 }
 
 // Visibility and policy are decided for a person. A call made for nobody (a
@@ -26,10 +34,10 @@ export function canSee(ctx: ActorContext, record: VisibilityRecord): boolean {
     )
 }
 
-function policyPredicate(
+function policyPredicateForScope(
   tenant: TenantRef,
   ctx: ActorContext,
-  objectType: LoadedObjectType,
+  objectTypeScopeExpr: Prisma.Sql,
   resourceType: 'record' | 'attribute',
   sensitivity: LoadedAttribute['sensitivity'] | undefined,
 ): Prisma.Sql {
@@ -37,73 +45,48 @@ function policyPredicate(
   const userId = ctx.onBehalfOf.uoaUserId
   const role = ctx.onBehalfOf.role
   // An agent is decided from its exact binding or its app's wildcard, as in
-  // api/src/services/policy.ts `evaluatePolicy`.
+  // api/src/services/policy.ts.
   const agentExact = `agent:${ctx.app}:${ctx.actor.id}`
   const agentWildcard = `agent:${ctx.app}:*`
-  const scopes = (alias: RuleAlias): Prisma.Sql => {
-    const rule = Prisma.raw(alias)
-    return Prisma.sql`(${rule}.scope = 'record' AND ${rule}.scope_id = r.id::text)
-      OR (${rule}.scope = 'object_type' AND ${rule}.scope_id = CAST(${objectType.id} AS text))
-      OR (${rule}.scope = 'team' AND ${rule}.scope_id = CAST(${tenant.teamId} AS text))`
-  }
-  const conditions = (alias: RuleAlias): Prisma.Sql => {
-    const rule = Prisma.raw(alias)
-    const unconditional = Prisma.sql`(${rule}.conditions IS NULL OR ${rule}.conditions = 'null'::jsonb)`
-    return sensitivity === undefined
-      ? unconditional
-      : Prisma.sql`(${unconditional} OR ${rule}.conditions = ${JSON.stringify({ sensitivity })}::jsonb)`
-  }
-  const binding = (alias: BindingAlias, agent: boolean): Prisma.Sql => {
-    const table = Prisma.raw(alias)
+  const scopes = Prisma.sql`(p.scope = 'record' AND p.scope_id = r.id::text)
+    OR (p.scope = 'object_type' AND p.scope_id = ${objectTypeScopeExpr})
+    OR (p.scope = 'team' AND p.scope_id = CAST(${tenant.teamId} AS text))`
+  const unconditional = Prisma.sql`(p.conditions IS NULL OR p.conditions = 'null'::jsonb)`
+  const conditions = sensitivity === undefined
+    ? unconditional
+    : Prisma.sql`(${unconditional} OR p.conditions = ${JSON.stringify({ sensitivity })}::jsonb)`
+  const binding = (agent: boolean): Prisma.Sql => {
     if (agent) {
-      return Prisma.sql`${table}.actor_type = 'agent' AND ${table}.actor_id IN (${agentExact}, ${agentWildcard})`
+      return Prisma.sql`b.actor_type = 'agent' AND b.actor_id IN (${agentExact}, ${agentWildcard})`
     }
     return role === null
-      ? Prisma.sql`${table}.actor_type = 'human' AND ${table}.actor_id = ${userId}`
-      : Prisma.sql`(${table}.actor_type = 'human' AND ${table}.actor_id = ${userId})
-        OR (${table}.actor_type = 'role' AND ${table}.actor_id = ${role})`
+      ? Prisma.sql`b.actor_type = 'human' AND b.actor_id = ${userId}`
+      : Prisma.sql`(b.actor_type = 'human' AND b.actor_id = ${userId})
+        OR (b.actor_type = 'role' AND b.actor_id = ${role})`
   }
-  const channel = (
-    current: Prisma.Sql,
-    higher: Prisma.Sql,
-    agent: boolean,
-    fallback: boolean,
-  ): Prisma.Sql => Prisma.sql`(
-    NOT EXISTS (SELECT 1 FROM policy_rules p JOIN policy_bindings b ON b.policy_rule_id = p.id
-      WHERE p.organization_id = r.organization_id AND p.team_id = r.team_id
-        AND p.resource_type = ${resourceType}::"PolicyResourceType" AND p.action = 'view' AND (${scopes('p')})
-        AND ${conditions('p')} AND (${current}) AND p.effect = 'deny' AND p.requires_approval = false)
-    AND NOT EXISTS (SELECT 1 FROM policy_rules p JOIN policy_bindings b ON b.policy_rule_id = p.id
-      WHERE p.organization_id = r.organization_id AND p.team_id = r.team_id
-        AND p.resource_type = ${resourceType}::"PolicyResourceType" AND p.action = 'view' AND (${scopes('p')})
-        AND ${conditions('p')} AND (${current}) AND p.effect = 'deny' AND p.requires_approval = true)
-    AND (${fallback ? Prisma.sql`NOT EXISTS (SELECT 1 FROM policy_rules p JOIN policy_bindings b ON b.policy_rule_id = p.id
-      WHERE p.organization_id = r.organization_id AND p.team_id = r.team_id
-        AND p.resource_type = ${resourceType}::"PolicyResourceType" AND p.action = 'view' AND (${scopes('p')})
-        AND ${conditions('p')} AND (${current}))` : Prisma.sql`false`} OR EXISTS (
-      SELECT 1 FROM policy_rules p JOIN policy_bindings b ON b.policy_rule_id = p.id
-      WHERE p.organization_id = r.organization_id AND p.team_id = r.team_id
-        AND p.resource_type = ${resourceType}::"PolicyResourceType" AND p.action = 'view' AND (${scopes('p')})
-        AND ${conditions('p')} AND (${current}) AND p.effect = 'allow' AND p.requires_approval = false
-        AND p.priority = (SELECT MAX(higher.priority) FROM policy_rules higher
-          JOIN policy_bindings hb ON hb.policy_rule_id = higher.id
-          WHERE higher.organization_id = p.organization_id AND higher.team_id = p.team_id
-            AND higher.resource_type = p.resource_type AND higher.action = p.action
-            AND (${scopes('higher')}) AND ${conditions('higher')} AND (${higher})
-            AND higher.effect = 'allow')
-        AND NOT EXISTS (SELECT 1 FROM policy_rules tied JOIN policy_bindings tb ON tb.policy_rule_id = tied.id
-          WHERE tied.organization_id = p.organization_id AND tied.team_id = p.team_id
-            AND tied.resource_type = p.resource_type AND tied.action = p.action
-            AND tied.priority = p.priority AND (${scopes('tied')}) AND ${conditions('tied')}
-            AND (${binding('tb', agent)}) AND tied.effect = 'allow' AND tied.requires_approval = true)
-    ))
-  )`
-  // The human channel falls back to "allowed" when no rule binds the person,
-  // for an agent's request as for a human's: view is outside the default-denied
-  // actions. The agent channel has no fallback — an agent holds no standing rights.
-  const human = channel(binding('b', false), binding('hb', false), false, true)
+  // Equivalent single-scan decision per channel:
+  // - Any matching deny (with or without approval) sorts first -> false
+  // - Otherwise highest-priority allow; any tie with requires_approval=true sorts first -> false
+  // - Empty rule set -> fallback (true for human view, false for agent)
+  const channel = (agent: boolean, fallback: boolean): Prisma.Sql => Prisma.sql`COALESCE((
+    SELECT (p.effect = 'allow' AND NOT p.requires_approval)
+    FROM policy_rules p
+    WHERE p.organization_id = r.organization_id
+      AND p.team_id = r.team_id
+      AND p.resource_type = ${resourceType}::"PolicyResourceType"
+      AND p.action = 'view'
+      AND (${scopes})
+      AND ${conditions}
+      AND EXISTS (
+        SELECT 1 FROM policy_bindings b
+        WHERE b.policy_rule_id = p.id AND (${binding(agent)})
+      )
+    ORDER BY (p.effect = 'deny') DESC, p.priority DESC, p.requires_approval DESC
+    LIMIT 1
+  ), ${fallback ? Prisma.sql`true` : Prisma.sql`false`})`
+  const human = channel(false, true)
   return ctx.actor.type === 'agent'
-    ? Prisma.sql`${human} AND ${channel(binding('b', true), binding('hb', true), true, false)}`
+    ? Prisma.sql`(${human} AND ${channel(true, false)})`
     : human
 }
 
@@ -114,20 +97,60 @@ function assertTenant(tenant: TenantRef, ctx: ActorContext): void {
 }
 
 export function rowAccess(
-  tenant: TenantRef, ctx: ActorContext, objectType: LoadedObjectType,
+  tenant: TenantRef,
+  ctx: ActorContext,
+  objectType: LoadedObjectType,
   recordState: 'active' | 'deleted' = 'active',
+  policyHints?: QueryPolicyHints,
 ): Prisma.Sql {
   assertTenant(tenant, ctx)
-  if (ctx.onBehalfOf === null) return Prisma.sql`false`
+  if (ctx.onBehalfOf === null || policyHints?.recordViewAllowed === false) return Prisma.sql`false`
   const userId = ctx.onBehalfOf.uoaUserId
+  const policyClause = policyHints?.recordViewAllowed === true
+    ? Prisma.empty
+    : Prisma.sql` AND ${policyPredicateForScope(
+      tenant, ctx, Prisma.sql`CAST(${objectType.id} AS text)`, 'record', undefined,
+    )}`
   return Prisma.sql`r.organization_id = ${tenant.organizationId}::uuid
     AND r.team_id = ${tenant.teamId}::uuid AND r.object_type_id = ${objectType.id}::uuid
     AND ${recordState === 'deleted' ? Prisma.sql`r.deleted_at IS NOT NULL` : Prisma.sql`r.deleted_at IS NULL`}
     AND r.merged_into_id IS NULL AND r.erased_at IS NULL
     AND (r.visibility = 'team' OR r.created_on_behalf_of = ${userId}
       OR (r.visibility = 'users' AND EXISTS (SELECT 1 FROM record_visibility_grants g
-        WHERE g.record_id = r.id AND g.uoa_user_id = ${userId})))
-    AND ${policyPredicate(tenant, ctx, objectType, 'record', undefined)}`
+        WHERE g.record_id = r.id AND g.uoa_user_id = ${userId})))${policyClause}`
+}
+
+/** Shared multi-object-type row access predicate (e.g. search across object types). */
+export function multiObjectRowAccess(
+  tenant: TenantRef,
+  ctx: ActorContext,
+  objectTypes: readonly LoadedObjectType[],
+  allowedByObjectTypeId?: ReadonlyMap<string, boolean>,
+): Prisma.Sql {
+  assertTenant(tenant, ctx)
+  if (ctx.onBehalfOf === null || objectTypes.length === 0) return Prisma.sql`false`
+  const userId = ctx.onBehalfOf.uoaUserId
+  const allHinted = allowedByObjectTypeId !== undefined
+    && objectTypes.every((objectType) => allowedByObjectTypeId.has(objectType.id))
+  const selectedIds = allHinted
+    ? objectTypes.filter((objectType) => allowedByObjectTypeId.get(objectType.id) === true).map((ot) => ot.id)
+    : objectTypes.map((objectType) => objectType.id)
+  if (selectedIds.length === 0) return Prisma.sql`false`
+  const typeClause = selectedIds.length === 1
+    ? Prisma.sql`r.object_type_id = ${selectedIds[0]}::uuid`
+    : Prisma.sql`r.object_type_id IN (${Prisma.join(selectedIds.map((id) => Prisma.sql`${id}::uuid`))})`
+  const policyClause = allHinted
+    ? Prisma.empty
+    : Prisma.sql` AND ${policyPredicateForScope(
+      tenant, ctx, Prisma.sql`r.object_type_id::text`, 'record', undefined,
+    )}`
+  return Prisma.sql`r.organization_id = ${tenant.organizationId}::uuid
+    AND r.team_id = ${tenant.teamId}::uuid
+    AND ${typeClause}
+    AND r.deleted_at IS NULL AND r.merged_into_id IS NULL AND r.erased_at IS NULL
+    AND (r.visibility = 'team' OR r.created_on_behalf_of = ${userId}
+      OR (r.visibility = 'users' AND EXISTS (SELECT 1 FROM record_visibility_grants g
+        WHERE g.record_id = r.id AND g.uoa_user_id = ${userId})))${policyClause}`
 }
 
 /** Correlated attribute-view gate for filter/sort membership; output redaction remains API-owned. */
@@ -136,11 +159,20 @@ export function attributeReadAccess(
   ctx: ActorContext,
   objectType: LoadedObjectType,
   attributes: readonly LoadedAttribute[],
+  policyHints?: QueryPolicyHints,
 ): Prisma.Sql {
   assertTenant(tenant, ctx)
   if (attributes.length === 0) return Prisma.empty
-  return Prisma.sql` AND ${Prisma.join(
-    attributes.map((attribute) => policyPredicate(tenant, ctx, objectType, 'attribute', attribute.sensitivity)),
-    ' AND ',
-  )}`
+  const sensitivities = [...new Set(attributes.map((attribute) => attribute.sensitivity))]
+  const predicates: Prisma.Sql[] = []
+  for (const sensitivity of sensitivities) {
+    const hinted = policyHints?.attributeViewAllowedBySensitivity?.get(sensitivity)
+    if (hinted === true) continue
+    if (hinted === false) return Prisma.sql` AND false`
+    predicates.push(policyPredicateForScope(
+      tenant, ctx, Prisma.sql`CAST(${objectType.id} AS text)`, 'attribute', sensitivity,
+    ))
+  }
+  if (predicates.length === 0) return Prisma.empty
+  return Prisma.sql` AND ${Prisma.join(predicates, ' AND ')}`
 }

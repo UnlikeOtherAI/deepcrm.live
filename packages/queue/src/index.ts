@@ -76,16 +76,17 @@ export async function enqueue(
   db: QueueEnqueueTx,
   input: EnqueueInput,
 ): Promise<{ id: string; created: boolean }> {
-  const existing = await existingJob(db, input)
-  if (existing !== null) return existing
   if (input.idempotencyKey !== undefined) {
-    const inserted = await db.queueJob.createMany({
-      data: storedJob(input),
+    const inserted = await db.queueJob.createManyAndReturn({
+      data: [storedJob(input)],
       skipDuplicates: true,
+      select: { id: true },
     })
-    const stored = await existingJob(db, input)
-    if (stored === null) throw new Error('Queue idempotency row was not stored')
-    return { id: stored.id, created: inserted.count === 1 }
+    const created = inserted[0]
+    if (created !== undefined) return { id: created.id, created: true }
+    const existing = await existingJob(db, input)
+    if (existing === null) throw new Error('Queue idempotency row was not stored')
+    return existing
   }
   const job = await db.queueJob.create({
     data: storedJob(input),

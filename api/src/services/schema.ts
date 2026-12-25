@@ -29,27 +29,76 @@ import {
 import { Prisma, tenantWhere } from '@deepcrm/db'
 import type { AppDeps } from '../deps.js'
 import type { ApprovalConsumption } from './approvals.js'
-import { checkPolicy } from './policy.js'
+import { clearRequestSchemaVersion, loadRequestSchema } from './context.js'
+import { listLists, listViews } from './lists.js'
+import { checkPolicy, loadPolicyEvaluator } from './policy.js'
 
-export function getSchema(deps: AppDeps, ctx: ActorContext): Promise<LoadedSchema>
+async function loadSchemaWithLiveDerivations(
+  deps: AppDeps,
+  ctx: ActorContext,
+  options: { refreshVersion?: boolean } = {},
+): Promise<LoadedSchema> {
+  const schema = await loadRequestSchema(deps, ctx, options)
+  const hasDerived = schema.objectTypes.some((ot) => ot.attributes.some(
+    (attr) => attr.derivation !== undefined && attr.derivation !== null,
+  ))
+  if (!hasDerived) return schema
+  return loadSchema(deps.db, ctx.tenant, { useCache: false })
+}
+
+export function getSchema(
+  deps: AppDeps,
+  ctx: ActorContext,
+  objectType?: undefined,
+  options?: { refreshVersion?: boolean },
+): Promise<LoadedSchema>
 export function getSchema(
   deps: AppDeps,
   ctx: ActorContext,
   objectType: string,
+  options?: { refreshVersion?: boolean },
 ): Promise<LoadedObjectType>
 export async function getSchema(
   deps: AppDeps,
   ctx: ActorContext,
   objectType?: string,
+  options: { refreshVersion?: boolean } = {},
 ): Promise<LoadedSchema | LoadedObjectType> {
-  await requireSchemaView(deps, ctx)
-  const schema = await loadSchema(deps.db, ctx.tenant, { useCache: false })
+  const [schema] = await Promise.all([
+    loadSchemaWithLiveDerivations(deps, ctx, options),
+    requireSchemaView(deps, ctx),
+  ])
   if (objectType === undefined) return schema
   const selected = schema.objectTypesBySlug.get(objectType)
   if (selected === undefined) {
     throw new ServiceError(ErrorCode.UNKNOWN_OBJECT_TYPE, 'Unknown object type')
   }
   return selected
+}
+
+/** Single-query schema + lists + views overview for `crm_schema_get` and `crm://schema`. */
+export async function getSchemaOverview(deps: AppDeps, ctx: ActorContext) {
+  const teamScopes = [{ scope: 'team' as const, id: ctx.tenant.teamId }]
+  const [schema, evaluator] = await Promise.all([
+    loadRequestSchema(deps, ctx),
+    loadPolicyEvaluator(deps.db, ctx, [
+      { resourceType: 'schema', action: 'view', scopes: teamScopes },
+      { resourceType: 'list', action: 'view', scopes: teamScopes },
+      { resourceType: 'view', action: 'view', scopes: teamScopes },
+    ]),
+  ])
+  const viewDecision = evaluator.evaluate({ resourceType: 'schema', action: 'view', scopes: teamScopes })
+  if (!viewDecision.allowed || viewDecision.requiresApproval) {
+    throw new ServiceError(
+      viewDecision.requiresApproval ? ErrorCode.APPROVAL_REQUIRED : ErrorCode.POLICY_DENIED,
+      'Schema access is not permitted',
+    )
+  }
+  const [lists, views] = await Promise.all([
+    listLists(deps, ctx, { schema, evaluator }),
+    listViews(deps, ctx, { schema, evaluator }),
+  ])
+  return { schema, lists, views }
 }
 
 export async function requireSchemaView(deps: AppDeps, ctx: ActorContext): Promise<void> {
@@ -124,10 +173,12 @@ export async function runSchemaDefine<T>(
   approval?: ApprovalConsumption,
 ): Promise<T> {
   await requireSchemaDefine(deps, ctx)
-  return inSchemaTransaction(deps, async (tx) => {
+  const result = await inSchemaTransaction(deps, async (tx) => {
     await approval?.consume(tx)
     return operation(tx, actor(ctx))
   })
+  clearRequestSchemaVersion(ctx)
+  return result
 }
 
 export const defineSchemaAttribute = (

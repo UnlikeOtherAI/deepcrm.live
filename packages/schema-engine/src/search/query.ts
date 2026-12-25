@@ -1,7 +1,7 @@
 import { Prisma, type Db, type TenantRef } from '@deepcrm/db'
 import { ErrorCode, ServiceError, type ActorContext } from '@deepcrm/schemas'
 
-import { rowAccess } from '../records/visibility.js'
+import { multiObjectRowAccess } from '../records/visibility.js'
 import type { LoadedObjectType } from '../schema/load.js'
 import type { Embedder } from './embedder.js'
 
@@ -20,6 +20,7 @@ export type SearchScope = {
   objectTypes: readonly LoadedObjectType[]
   sourceObjectTypes: readonly LoadedObjectType[]
   limit: number
+  allowedObjectTypeIds?: ReadonlyMap<string, boolean>
 }
 export type SemanticInput =
   | { query: string; similarTo?: never }
@@ -40,13 +41,7 @@ function access(
   scope: SearchScope,
   objectTypes: readonly LoadedObjectType[] = scope.objectTypes,
 ): Prisma.Sql {
-  if (objectTypes.length === 0) return Prisma.sql`false`
-  return Prisma.join(
-    objectTypes.map((objectType) => Prisma.sql`(${rowAccess(
-      scope.tenant, scope.ctx, objectType,
-    )})`),
-    ' OR ',
-  )
+  return multiObjectRowAccess(scope.tenant, scope.ctx, objectTypes, scope.allowedObjectTypeIds)
 }
 
 export function searchQuery(input: SearchQueryInput): Prisma.Sql {

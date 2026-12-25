@@ -1,7 +1,9 @@
 import {
-  loadSchema,
+  countQueryRecords as engineCountQueryRecords,
   queryRecords as engineQueryRecords,
+  type LoadedAttribute,
   type QueryInput,
+  type QueryPolicyHints,
 } from '@deepcrm/schema-engine'
 import {
   ErrorCode,
@@ -15,9 +17,12 @@ import {
 } from '@deepcrm/schemas'
 
 import type { AppDeps } from '../deps.js'
+import { loadRequestSchema } from './context.js'
 import {
   loadPolicyEvaluator,
+  type PolicyEvaluator,
   type PolicyRequest,
+  type PolicyScopeRef,
 } from './policy.js'
 import type { QueryCursorBinding } from './query-cursor.js'
 import { recordBoundary } from './record-boundary.js'
@@ -146,6 +151,31 @@ function binding(
   }
 }
 
+function buildQueryPolicyHints(
+  evaluator: PolicyEvaluator,
+  scopes: PolicyScopeRef[],
+  sensitiveAttributes: readonly LoadedAttribute[],
+): QueryPolicyHints | undefined {
+  const noRecordRule = !evaluator.hasRecordScopedRule('record', 'view')
+  const noAttributeRule = !evaluator.hasRecordScopedRule('attribute', 'view')
+  if (!noRecordRule && !noAttributeRule) return undefined
+  const hints: QueryPolicyHints = {}
+  if (noRecordRule) {
+    const decision = evaluator.evaluate({ resourceType: 'record', action: 'view', scopes })
+    hints.recordViewAllowed = decision.allowed && !decision.requiresApproval
+  }
+  if (noAttributeRule && sensitiveAttributes.length > 0) {
+    const bySensitivity = new Map<LoadedAttribute['sensitivity'], boolean>()
+    for (const attribute of sensitiveAttributes) {
+      if (bySensitivity.has(attribute.sensitivity)) continue
+      const decision = evaluator.evaluate(attributeRequest(scopes, attribute))
+      bySensitivity.set(attribute.sensitivity, decision.allowed && !decision.requiresApproval)
+    }
+    hints.attributeViewAllowedBySensitivity = bySensitivity
+  }
+  return hints
+}
+
 async function queryRecordsOperation(
   deps: AppDeps,
   ctx: ActorContext,
@@ -155,7 +185,14 @@ async function queryRecordsOperation(
 ): Promise<RecordQueryResult> {
   return recordBoundary(deps.db, deps.ids, ctx, async () => {
     const query = parseQuery(input, maxLimit)
-    const schema = await loadSchema(deps.db, ctx.tenant)
+    const teamScopes = [{ scope: 'team' as const, id: ctx.tenant.teamId }]
+    const [schema, evaluator] = await Promise.all([
+      loadRequestSchema(deps, ctx),
+      loadPolicyEvaluator(deps.db, ctx, [
+        { resourceType: 'record', action: 'view', scopes: teamScopes },
+        { resourceType: 'attribute', action: 'view', scopes: teamScopes },
+      ]),
+    ])
     const objectType = selectedObjectType(schema, query.objectType)
     const scopes = queryScopes(ctx, objectType)
     const sensitiveSlugs = filterAttributes(query.filter)
@@ -163,20 +200,15 @@ async function queryRecordsOperation(
     const sensitiveAttributes = [...sensitiveSlugs].sort().map((slug) => (
       selectedAttribute(schema, objectType, slug)
     ))
-    const projectedAttributes = query.attributes === undefined
-      ? [...objectType.attributes]
-      : query.attributes.map((slug) => selectedAttribute(schema, objectType, slug))
+    if (query.attributes !== undefined) {
+      for (const slug of query.attributes) selectedAttribute(schema, objectType, slug)
+    }
     const recordRequest: PolicyRequest = {
       resourceType: 'record', action: 'view', scopes,
     }
     const sensitiveRequests = sensitiveAttributes.map((attribute) => (
       attributeRequest(scopes, attribute)
     ))
-    const evaluator = await loadPolicyEvaluator(deps.db, ctx, [
-      recordRequest,
-      ...sensitiveRequests,
-      ...projectedAttributes.map((attribute) => attributeRequest(scopes, attribute)),
-    ])
     await preauthorize(
       deps, ctx, objectType, evaluator, [recordRequest, ...sensitiveRequests], integration.tool,
     )
@@ -184,6 +216,7 @@ async function queryRecordsOperation(
     const after = input.cursor === undefined
       ? undefined
       : deps.queryCursor.open(input.cursor, cursorBinding)
+    const policyHints = buildQueryPolicyHints(evaluator, scopes, sensitiveAttributes)
     const engineInput: QueryInput = {
       recordState: query.recordState,
       ...(query.filter === undefined ? {} : { filter: query.filter }),
@@ -191,6 +224,7 @@ async function queryRecordsOperation(
       ...(after === undefined ? {} : { after }),
       limit: query.limit,
       includeTotal: query.includeTotal,
+      ...(policyHints === undefined ? {} : { policyHints }),
     }
     const page = await engineQueryRecords(
       deps.db, ctx.tenant, ctx, schema, objectType, engineInput,
@@ -222,20 +256,43 @@ export async function countRecords(
   ctx: ActorContext,
   input: Pick<RecordQueryInput, 'objectType' | 'filter'>,
 ): Promise<{ count: number }> {
-  const result = await queryRecordsOperation(deps, ctx, {
-    objectType: input.objectType,
-    ...(input.filter === undefined ? {} : { filter: input.filter }),
-    attributes: [],
-    includeTotal: true,
-    limit: 1,
-  }, {
-    tool: 'crm_records_count',
-    cursorArguments: recordCursorArguments,
+  return recordBoundary(deps.db, deps.ids, ctx, async () => {
+    const query = parseQuery({
+      objectType: input.objectType,
+      ...(input.filter === undefined ? {} : { filter: input.filter }),
+      attributes: [],
+      includeTotal: true,
+      limit: 1,
+    })
+    const teamScopes = [{ scope: 'team' as const, id: ctx.tenant.teamId }]
+    const [schema, evaluator] = await Promise.all([
+      loadRequestSchema(deps, ctx),
+      loadPolicyEvaluator(deps.db, ctx, [
+        { resourceType: 'record', action: 'view', scopes: teamScopes },
+        { resourceType: 'attribute', action: 'view', scopes: teamScopes },
+      ]),
+    ])
+    const objectType = selectedObjectType(schema, query.objectType)
+    const scopes = queryScopes(ctx, objectType)
+    const sensitiveAttributes = [...filterAttributes(query.filter)].sort().map((slug) => (
+      selectedAttribute(schema, objectType, slug)
+    ))
+    const recordRequest: PolicyRequest = { resourceType: 'record', action: 'view', scopes }
+    const sensitiveRequests = sensitiveAttributes.map((attribute) => (
+      attributeRequest(scopes, attribute)
+    ))
+    await preauthorize(
+      deps, ctx, objectType, evaluator, [recordRequest, ...sensitiveRequests], 'crm_records_count',
+    )
+    const policyHints = buildQueryPolicyHints(evaluator, scopes, sensitiveAttributes)
+    const count = await engineCountQueryRecords(deps.db, ctx.tenant, ctx, schema, objectType, {
+      recordState: query.recordState,
+      ...(query.filter === undefined ? {} : { filter: query.filter }),
+      sort: query.sort,
+      ...(policyHints === undefined ? {} : { policyHints }),
+    })
+    return { count }
   })
-  if (result.total === undefined) {
-    throw new ServiceError(ErrorCode.INTERNAL, 'Record count was not returned')
-  }
-  return { count: result.total }
 }
 
 export function queryRecordsForTool(

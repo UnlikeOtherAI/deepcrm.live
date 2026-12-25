@@ -1,14 +1,27 @@
-import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js'
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
+import { UriTemplate, type Variables } from '@modelcontextprotocol/sdk/shared/uriTemplate.js'
+import {
+  ErrorCode as McpErrorCode,
+  ListResourcesRequestSchema,
+  ListResourceTemplatesRequestSchema,
+  McpError,
+  ReadResourceRequestSchema,
+  type ReadResourceResult,
+} from '@modelcontextprotocol/sdk/types.js'
 import { ErrorCode, ServiceError, Slug, type ActorContext } from '@deepcrm/schemas'
 import type { AppDeps } from '../deps.js'
 import { getList, getView, listLists, listViews } from '../services/lists.js'
-import { getSchema, listSchemaTemplates } from '../services/schema.js'
+import { getSchema, getSchemaOverview, listSchemaTemplates } from '../services/schema.js'
 import { presentObjectType, presentSchema } from './schema-presenters.js'
 
-function jsonResource(uri: URL, value: unknown) {
+function jsonResource(uri: URL, value: unknown): ReadResourceResult {
   return {
     contents: [{ uri: uri.href, mimeType: 'application/json', text: JSON.stringify(value) }],
   }
+}
+
+function preSerializedJsonResource(uri: URL, text: string): ReadResourceResult {
+  return { contents: [{ uri: uri.href, mimeType: 'application/json', text }] }
 }
 
 const filteringHelp = {
@@ -114,90 +127,163 @@ function limitsHelp(deps: AppDeps) {
   }
 }
 
-export function registerResources(server: McpServer, ctx: ActorContext, deps: AppDeps): void {
-  server.registerResource('filtering-help', 'crm://help/filtering', {
+const FILTERING_HELP_JSON = JSON.stringify(filteringHelp)
+
+type StaticResource = {
+  uri: string
+  name: string
+  title: string
+  description: string
+  mimeType: string
+  read: (uri: URL, ctx: ActorContext, deps: AppDeps) => Promise<ReadResourceResult> | ReadResourceResult
+}
+
+type StaticResourceTemplate = {
+  name: string
+  uriTemplate: string
+  matcher: UriTemplate
+  title: string
+  description: string
+  mimeType: string
+  read: (
+    uri: URL,
+    variables: Variables,
+    ctx: ActorContext,
+    deps: AppDeps,
+  ) => Promise<ReadResourceResult>
+}
+
+const STATIC_RESOURCES: readonly StaticResource[] = [
+  {
+    uri: 'crm://help/filtering',
+    name: 'filtering-help',
     title: 'Filtering grammar',
     description: 'Filter operators, limits, and examples for crm_records_query.',
     mimeType: 'application/json',
-  }, async (uri) => jsonResource(uri, filteringHelp))
-
-  server.registerResource('limits-help', 'crm://help/limits', {
+    read: (uri) => preSerializedJsonResource(uri, FILTERING_HELP_JSON),
+  },
+  {
+    uri: 'crm://help/limits',
+    name: 'limits-help',
     title: 'DeepCRM limits and modelling choices',
     description: 'Numeric MCP caps and guidance for choosing equivalent CRM capability shapes.',
     mimeType: 'application/json',
-  }, async (uri) => jsonResource(uri, limitsHelp(deps)))
-
-  server.registerResource('schema', 'crm://schema', {
+    read: (uri, _ctx, deps) => jsonResource(uri, limitsHelp(deps)),
+  },
+  {
+    uri: 'crm://schema',
+    name: 'schema',
     title: 'Workspace schema',
     description: 'Current object types, relation types, and matching rules for this workspace. For recovery, discover crm_records_query record_state=deleted and crm_record_get include_deleted=true (UUID only) in tools/list; current read policy and visibility still apply.',
     mimeType: 'application/json',
-  }, async (uri) => {
-    const [schema, lists, views] = await Promise.all([getSchema(deps, ctx), listLists(deps, ctx), listViews(deps, ctx)])
-    return jsonResource(uri, presentSchema(schema, lists, views))
-  })
-
-  server.registerResource('schema-object', new ResourceTemplate('crm://schema/{object_type}', {
-    list: undefined,
-  }), {
-    title: 'Object type schema',
-    description: 'Full schema detail for one object type addressed by slug.',
-    mimeType: 'application/json',
-  }, async (uri, variables) => {
-    const objectType = variables['object_type']
-    if (typeof objectType !== 'string') {
-      throw new ServiceError(ErrorCode.VALIDATION_FAILED, 'Object type resource is invalid')
-    }
-    const schema = await getSchema(deps, ctx)
-    const selected = schema.objectTypesBySlug.get(objectType)
-    if (selected === undefined) throw new ServiceError(ErrorCode.UNKNOWN_OBJECT_TYPE, 'Unknown object type')
-    return jsonResource(uri, presentObjectType(schema, selected))
-  })
-
-  server.registerResource('views', 'crm://views', {
+    read: async (uri, ctx, deps) => {
+      const { schema, lists, views } = await getSchemaOverview(deps, ctx)
+      return jsonResource(uri, presentSchema(schema, lists, views))
+    },
+  },
+  {
+    uri: 'crm://views',
+    name: 'views',
     title: 'Saved views',
     description: 'Policy-filtered saved view index with slug, name, and object type.',
     mimeType: 'application/json',
-  }, async (uri) => jsonResource(uri, { views: await listViews(deps, ctx) }))
-
-  server.registerResource('lists', 'crm://lists', {
+    read: async (uri, ctx, deps) => jsonResource(uri, { views: await listViews(deps, ctx) }),
+  },
+  {
+    uri: 'crm://lists',
+    name: 'lists',
     title: 'Lists and dynamic segments',
     description: 'Policy-filtered list index with kind, object scope, refresh state, and evaluation version.',
     mimeType: 'application/json',
-  }, async (uri) => jsonResource(uri, { lists: await listLists(deps, ctx) }))
-
-  server.registerResource('list', new ResourceTemplate('crm://lists/{slug}', {
-    list: undefined,
-  }), {
-    title: 'List definition',
-    description: 'Full policy-filtered static or dynamic list definition addressed by slug.',
-    mimeType: 'application/json',
-  }, async (uri, variables) => {
-    const slug = Slug.safeParse(variables['slug'])
-    if (!slug.success) {
-      throw new ServiceError(ErrorCode.VALIDATION_FAILED, 'List resource is invalid')
-    }
-    return jsonResource(uri, await getList(deps, ctx, slug.data))
-  })
-
-  server.registerResource('view', new ResourceTemplate('crm://views/{slug}', {
-    list: undefined,
-  }), {
-    title: 'Saved view definition',
-    description: 'Full policy-filtered saved view definition addressed by slug.',
-    mimeType: 'application/json',
-  }, async (uri, variables) => {
-    const slug = Slug.safeParse(variables['slug'])
-    if (!slug.success) {
-      throw new ServiceError(ErrorCode.VALIDATION_FAILED, 'View resource is invalid')
-    }
-    return jsonResource(uri, await getView(deps, ctx, slug.data))
-  })
-
-  server.registerResource('templates', 'crm://templates', {
+    read: async (uri, ctx, deps) => jsonResource(uri, { lists: await listLists(deps, ctx) }),
+  },
+  {
+    uri: 'crm://templates',
+    name: 'templates',
     title: 'Schema templates',
     description: 'Available schema template slugs and descriptions for crm_template_apply.',
     mimeType: 'application/json',
-  }, async (uri) => jsonResource(uri, {
-    templates: await listSchemaTemplates(deps, ctx),
-  }))
+    read: async (uri, ctx, deps) => jsonResource(uri, {
+      templates: await listSchemaTemplates(deps, ctx),
+    }),
+  },
+]
+
+const STATIC_RESOURCE_TEMPLATES: readonly StaticResourceTemplate[] = [
+  {
+    name: 'schema-object',
+    uriTemplate: 'crm://schema/{object_type}',
+    matcher: new UriTemplate('crm://schema/{object_type}'),
+    title: 'Object type schema',
+    description: 'Full schema detail for one object type addressed by slug.',
+    mimeType: 'application/json',
+    read: async (uri, variables, ctx, deps) => {
+      const objectType = variables['object_type']
+      if (typeof objectType !== 'string') {
+        throw new ServiceError(ErrorCode.VALIDATION_FAILED, 'Object type resource is invalid')
+      }
+      const schema = await getSchema(deps, ctx)
+      const selected = schema.objectTypesBySlug.get(objectType)
+      if (selected === undefined) throw new ServiceError(ErrorCode.UNKNOWN_OBJECT_TYPE, 'Unknown object type')
+      return jsonResource(uri, presentObjectType(schema, selected))
+    },
+  },
+  {
+    name: 'list',
+    uriTemplate: 'crm://lists/{slug}',
+    matcher: new UriTemplate('crm://lists/{slug}'),
+    title: 'List definition',
+    description: 'Full policy-filtered static or dynamic list definition addressed by slug.',
+    mimeType: 'application/json',
+    read: async (uri, variables, ctx, deps) => {
+      const slug = Slug.safeParse(variables['slug'])
+      if (!slug.success) {
+        throw new ServiceError(ErrorCode.VALIDATION_FAILED, 'List resource is invalid')
+      }
+      return jsonResource(uri, await getList(deps, ctx, slug.data))
+    },
+  },
+  {
+    name: 'view',
+    uriTemplate: 'crm://views/{slug}',
+    matcher: new UriTemplate('crm://views/{slug}'),
+    title: 'Saved view definition',
+    description: 'Full policy-filtered saved view definition addressed by slug.',
+    mimeType: 'application/json',
+    read: async (uri, variables, ctx, deps) => {
+      const slug = Slug.safeParse(variables['slug'])
+      if (!slug.success) {
+        throw new ServiceError(ErrorCode.VALIDATION_FAILED, 'View resource is invalid')
+      }
+      return jsonResource(uri, await getView(deps, ctx, slug.data))
+    },
+  },
+]
+
+const RESOURCES_BY_URI = new Map(STATIC_RESOURCES.map((entry) => [entry.uri, entry]))
+const LIST_RESOURCES_RESULT = {
+  resources: STATIC_RESOURCES.map(({ uri, name, title, description, mimeType }) => ({
+    uri, name, title, description, mimeType,
+  })),
+}
+const LIST_RESOURCE_TEMPLATES_RESULT = {
+  resourceTemplates: STATIC_RESOURCE_TEMPLATES.map(({ name, uriTemplate, title, description, mimeType }) => ({
+    name, uriTemplate, title, description, mimeType,
+  })),
+}
+
+export function registerResources(server: McpServer, ctx: ActorContext, deps: AppDeps): void {
+  server.server.registerCapabilities({ resources: { listChanged: true } })
+  server.server.setRequestHandler(ListResourcesRequestSchema, () => LIST_RESOURCES_RESULT)
+  server.server.setRequestHandler(ListResourceTemplatesRequestSchema, () => LIST_RESOURCE_TEMPLATES_RESULT)
+  server.server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
+    const uri = new URL(request.params.uri)
+    const exact = RESOURCES_BY_URI.get(uri.toString())
+    if (exact !== undefined) return exact.read(uri, ctx, deps)
+    for (const template of STATIC_RESOURCE_TEMPLATES) {
+      const variables = template.matcher.match(uri.toString())
+      if (variables !== null) return template.read(uri, variables, ctx, deps)
+    }
+    throw new McpError(McpErrorCode.InvalidParams, `Resource ${uri} not found`)
+  })
 }

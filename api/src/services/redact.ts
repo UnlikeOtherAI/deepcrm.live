@@ -26,6 +26,8 @@ export type RecordOut = {
   redacted_attributes: string[]
 }
 
+const sortedAttributesCache = new WeakMap<LoadedObjectType, readonly LoadedAttribute[]>()
+
 function objectType(schema: LoadedSchema, record: QueryRecord): LoadedObjectType {
   const found = schema.objectTypesById.get(record.objectTypeId)
   if (found === undefined) {
@@ -34,13 +36,22 @@ function objectType(schema: LoadedSchema, record: QueryRecord): LoadedObjectType
   return found
 }
 
+function allSortedAttributes(selected: LoadedObjectType): readonly LoadedAttribute[] {
+  const cached = sortedAttributesCache.get(selected)
+  if (cached !== undefined) return cached
+  const sorted = [...selected.attributes].sort(bySlug)
+  sortedAttributesCache.set(selected, sorted)
+  return sorted
+}
+
 function selectedAttributes(
   selected: LoadedObjectType,
   requestedAttributes: readonly string[] | undefined,
 ): readonly LoadedAttribute[] {
-  if (requestedAttributes === undefined) return [...selected.attributes].sort(bySlug)
+  const sorted = allSortedAttributes(selected)
+  if (requestedAttributes === undefined) return sorted
   const requested = new Set(requestedAttributes)
-  return selected.attributes.filter((attribute) => requested.has(attribute.slug)).sort(bySlug)
+  return sorted.filter((attribute) => requested.has(attribute.slug))
 }
 
 function bySlug(left: LoadedAttribute, right: LoadedAttribute): number {
@@ -73,9 +84,49 @@ export function buildRedactionMatrix(
   requestedAttributes?: readonly string[],
 ): RedactionMatrix {
   const deniedByRecordId = new Map<string, ReadonlySet<string>>()
+  if (records.length === 0) return { teamId: ctx.tenant.teamId, deniedByRecordId }
+
+  const hasRecordRule = evaluator.hasRecordScopedRule('attribute', 'view')
+  const selectedByObjectType = new Map<string, readonly LoadedAttribute[]>()
+  const sharedDeniedByObjectType = hasRecordRule ? undefined : new Map<string, ReadonlySet<string>>()
+
   for (const record of records) {
+    let selected = selectedByObjectType.get(record.objectTypeId)
+    if (selected === undefined) {
+      selected = selectedAttributes(objectType(schema, record), requestedAttributes)
+      selectedByObjectType.set(record.objectTypeId, selected)
+    }
+    if (sharedDeniedByObjectType !== undefined) {
+      let denied = sharedDeniedByObjectType.get(record.objectTypeId)
+      if (denied === undefined) {
+        const computed = new Set<string>()
+        const scopes: PolicyScopeRef[] = [
+          { scope: 'team', id: ctx.tenant.teamId },
+          { scope: 'object_type', id: record.objectTypeId },
+        ]
+        const decisionBySensitivity = new Map<LoadedAttribute['sensitivity'], boolean>()
+        for (const attribute of selected) {
+          let allowed = decisionBySensitivity.get(attribute.sensitivity)
+          if (allowed === undefined) {
+            const decision = evaluator.evaluate({
+              resourceType: 'attribute',
+              action: 'view',
+              scopes,
+              sensitivity: attribute.sensitivity,
+            })
+            allowed = decision.allowed && !decision.requiresApproval
+            decisionBySensitivity.set(attribute.sensitivity, allowed)
+          }
+          if (!allowed) computed.add(attribute.slug)
+        }
+        denied = computed
+        sharedDeniedByObjectType.set(record.objectTypeId, denied)
+      }
+      deniedByRecordId.set(record.id, denied)
+      continue
+    }
     const denied = new Set<string>()
-    for (const attribute of selectedAttributes(objectType(schema, record), requestedAttributes)) {
+    for (const attribute of selected) {
       const decision = evaluator.evaluate(attributeViewRequest(ctx, record, attribute))
       if (!decision.allowed || decision.requiresApproval) denied.add(attribute.slug)
     }

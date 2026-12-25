@@ -1,4 +1,3 @@
-import { tenantWhere } from '@deepcrm/db'
 import {
   AttributeSpec,
   ErrorCode,
@@ -14,7 +13,6 @@ import {
   getAttributeType,
   keyHash,
   listLinks,
-  loadSchema,
   normalizedAttributeValue,
   type LoadedObjectType,
   type LoadedSchema,
@@ -22,10 +20,11 @@ import {
 } from '@deepcrm/schema-engine'
 
 import type { AppDeps } from '../deps.js'
+import { loadRequestSchema } from './context.js'
 import { loadPolicyEvaluator, type PolicyRequest, type PolicyScopeRef } from './policy.js'
 import { recordBoundary } from './record-boundary.js'
 import { recordTimeline, type RecordTimelineResult } from './timeline.js'
-import { findVisibleLiveRecords, resolveVisibleRecord } from './record-visibility.js'
+import { findVisibleLiveRecords, visibleWhere } from './record-visibility.js'
 import { buildRedactionMatrix, redactForActor, type RecordOut } from './redact.js'
 
 export type GetRecordInput = {
@@ -181,33 +180,55 @@ export function asQueryRecord(row: {
   return { ...row, data: row.data }
 }
 
+const RECORD_READ_SELECT = {
+  id: true,
+  objectTypeId: true,
+  data: true,
+  displayName: true,
+  ownerType: true,
+  ownerId: true,
+  visibility: true,
+  createdOnBehalfOf: true,
+  origin: true,
+  version: true,
+  lastActivityAt: true,
+  createdAt: true,
+  updatedAt: true,
+  deletedAt: true,
+  mergedIntoId: true,
+  erasedAt: true,
+} as const
+
 async function visibleRecord(
   deps: AppDeps, ctx: ActorContext, id: string, includeDeleted: boolean,
 ): Promise<{ record: QueryRecord; redirectedFrom?: string }> {
-  const resolved = await resolveVisibleRecord(deps.db, ctx, id)
-  const state = await deps.db.record.findFirst({
-    where: { ...tenantWhere(ctx.tenant), id: resolved.record.id },
-    select: { erasedAt: true },
+  const original = await deps.db.record.findFirst({
+    where: { ...visibleWhere(ctx), id },
+    select: RECORD_READ_SELECT,
   })
-  if (state?.erasedAt !== null && state?.erasedAt !== undefined) {
-    throw new ServiceError(ErrorCode.ERASED, 'Record has been erased')
+  if (original === null) throw new ServiceError(ErrorCode.NOT_FOUND, 'Record not found')
+  if (original.mergedIntoId === null) {
+    if (original.erasedAt !== null) throw new ServiceError(ErrorCode.ERASED, 'Record has been erased')
+    if (!includeDeleted && original.deletedAt !== null) {
+      throw new ServiceError(ErrorCode.NOT_FOUND, 'Record not found')
+    }
+    return { record: asQueryRecord(original) }
   }
-  const row = await deps.db.record.findFirst({
-    where: {
-      ...tenantWhere(ctx.tenant), id: resolved.record.id,
-      ...(includeDeleted ? {} : { deletedAt: null }), mergedIntoId: null, erasedAt: null,
-    },
-    select: {
-      id: true, objectTypeId: true, data: true, displayName: true, ownerType: true, ownerId: true,
-      visibility: true, createdOnBehalfOf: true, origin: true, version: true, lastActivityAt: true,
-      createdAt: true, updatedAt: true, deletedAt: true,
-    },
+  const survivor = await deps.db.record.findFirst({
+    where: { ...visibleWhere(ctx), id: original.mergedIntoId },
+    select: RECORD_READ_SELECT,
   })
-  if (row === null) throw new ServiceError(ErrorCode.NOT_FOUND, 'Record not found')
-  return {
-    record: asQueryRecord(row),
-    ...(resolved.redirectedFrom === undefined ? {} : { redirectedFrom: resolved.redirectedFrom }),
+  if (survivor === null) throw new ServiceError(ErrorCode.NOT_FOUND, 'Record not found')
+  if (
+    survivor.deletedAt !== null
+    || survivor.erasedAt !== null
+    || survivor.mergedIntoId !== null
+  ) {
+    throw new ServiceError(ErrorCode.MERGED, 'Merged record survivor is unavailable', {
+      redirect_to: survivor.id,
+    })
   }
+  return { record: asQueryRecord(survivor), redirectedFrom: id }
 }
 
 async function resolveUnique(
@@ -311,41 +332,32 @@ export async function getRecord(
   return recordBoundary(deps.db, deps.ids, ctx, async () => {
     const target = lookup(input)
     const timelineLimit = requestedTimeline(input)
-    const schema = await loadSchema(deps.db, ctx.tenant)
-    const recordId = target.kind === 'id'
-      ? target.id
-      : await resolveUnique(deps, ctx, schema, target)
-    const resolved = await visibleRecord(deps, ctx, recordId, input.includeDeleted === true)
+    const viewRequests: PolicyRequest[] = [
+      { resourceType: 'record', action: 'view', scopes: [{ scope: 'team', id: ctx.tenant.teamId }] },
+      { resourceType: 'attribute', action: 'view', scopes: [{ scope: 'team', id: ctx.tenant.teamId }] },
+    ]
+    let schema: LoadedSchema
+    let resolved: { record: QueryRecord; redirectedFrom?: string }
+    let evaluator: Awaited<ReturnType<typeof loadPolicyEvaluator>>
+    if (target.kind === 'id') {
+      ;[schema, resolved, evaluator] = await Promise.all([
+        loadRequestSchema(deps, ctx),
+        visibleRecord(deps, ctx, target.id, input.includeDeleted === true),
+        loadPolicyEvaluator(deps.db, ctx, viewRequests),
+      ])
+    } else {
+      ;[schema, evaluator] = await Promise.all([
+        loadRequestSchema(deps, ctx),
+        loadPolicyEvaluator(deps.db, ctx, viewRequests),
+      ])
+      const recordId = await resolveUnique(deps, ctx, schema, target)
+      resolved = await visibleRecord(deps, ctx, recordId, input.includeDeleted === true)
+    }
     const primary = resolved.record
     const objectType = schema.objectTypesById.get(primary.objectTypeId)
     if (objectType === undefined || objectType.archivedAt !== null) {
       throw new ServiceError(ErrorCode.SCHEMA_CONFLICT, 'Record object type is not active')
     }
-    const entries = input.includeLinks === true
-      ? await listLinks(deps.db, ctx, schema, {
-        recordId: primary.id, includeDeletedRecord: input.includeDeleted === true,
-      })
-      : []
-    const relatedIds = entries.map((entry) => entry.relatedRecordId)
-    const visibleRelated = await findVisibleLiveRecords(deps.db, ctx, relatedIds)
-    const visibleRelatedIds = new Set(visibleRelated.map((record) => record.id))
-    const relatedRows = visibleRelatedIds.size === 0 ? [] : await deps.db.record.findMany({
-      where: {
-        ...tenantWhere(ctx.tenant), id: { in: [...visibleRelatedIds] }, deletedAt: null,
-        mergedIntoId: null, erasedAt: null,
-      },
-      select: {
-        id: true, objectTypeId: true, data: true, displayName: true, ownerType: true, ownerId: true,
-        visibility: true, createdOnBehalfOf: true, origin: true, version: true, lastActivityAt: true,
-        createdAt: true, updatedAt: true, deletedAt: true,
-      },
-    })
-    const related = relatedRows.map(asQueryRecord)
-    const evaluator = await loadPolicyEvaluator(deps.db, ctx, [
-      recordRequest(ctx, primary),
-      ...related.map((record) => recordRequest(ctx, record)),
-      { resourceType: 'attribute', action: 'view', scopes: [{ scope: 'team', id: ctx.tenant.teamId }] },
-    ])
     const primaryDecision = evaluator.evaluate(recordRequest(ctx, primary))
     if (!primaryDecision.allowed || primaryDecision.requiresApproval) {
       await writeDeniedAudit(deps, ctx, primary)
@@ -354,6 +366,27 @@ export async function getRecord(
         'Record read is not permitted', { resource: 'record', action: 'view' },
       )
     }
+    const entries = input.includeLinks === true
+      ? await listLinks(deps.db, ctx, schema, {
+        recordId: primary.id, includeDeletedRecord: input.includeDeleted === true,
+      })
+      : []
+    const relatedIds = [...new Set(entries.map((entry) => entry.relatedRecordId))]
+    const relatedRows = relatedIds.length === 0 ? [] : await deps.db.record.findMany({
+      where: {
+        ...visibleWhere(ctx),
+        id: { in: relatedIds },
+        deletedAt: null,
+        mergedIntoId: null,
+        erasedAt: null,
+      },
+      select: {
+        id: true, objectTypeId: true, data: true, displayName: true, ownerType: true, ownerId: true,
+        visibility: true, createdOnBehalfOf: true, origin: true, version: true, lastActivityAt: true,
+        createdAt: true, updatedAt: true, deletedAt: true,
+      },
+    })
+    const related = relatedRows.map(asQueryRecord)
     const permittedRelated = related.filter((record) => {
       const decision = evaluator.evaluate(recordRequest(ctx, record))
       return decision.allowed && !decision.requiresApproval

@@ -8,7 +8,8 @@ import {
 import { onBehalfOfUserId, ErrorCode, Filter, ServiceError, Sort, type ActorContext } from '@deepcrm/schemas'
 
 import type { AppDeps } from '../deps.js'
-import { loadPolicyEvaluator, type PolicyRequest, type PolicyScopeRef } from './policy.js'
+import { clearRequestSchemaVersion, loadRequestSchema } from './context.js'
+import { loadPolicyEvaluator, type PolicyEvaluator, type PolicyRequest, type PolicyScopeRef } from './policy.js'
 import { queryRecordsForTool, type RecordQueryResult } from './record-query.js'
 import { selectedAttribute, selectedObjectType } from './record-query-authorization.js'
 import { recordBoundary } from './record-boundary.js'
@@ -125,7 +126,7 @@ function publicView(schema: LoadedSchema, view: LoadedView): ViewDetail {
 }
 
 async function activeView(deps: AppDeps, ctx: ActorContext, slug: string): Promise<[LoadedSchema, LoadedView]> {
-  const schema = await loadSchema(deps.db, ctx.tenant)
+  const schema = await loadRequestSchema(deps, ctx)
   const view = schema.viewsBySlug.get(slug)
   if (view === undefined) failure(ErrorCode.NOT_FOUND, 'View not found')
   return [schema, view]
@@ -137,10 +138,15 @@ export async function getView(deps: AppDeps, ctx: ActorContext, slug: string): P
   return publicView(schema, view)
 }
 
-export async function listViews(deps: AppDeps, ctx: ActorContext): Promise<ViewSummary[]> {
-  const schema = await loadSchema(deps.db, ctx.tenant)
+export async function listViews(
+  deps: AppDeps,
+  ctx: ActorContext,
+  preloaded?: { schema?: LoadedSchema; evaluator?: PolicyEvaluator },
+): Promise<ViewSummary[]> {
+  const schema = preloaded?.schema ?? await loadRequestSchema(deps, ctx)
+  if (schema.views.length === 0) return []
   const requests = schema.views.map((view) => viewRequest(ctx, view, 'view'))
-  const evaluator = await loadPolicyEvaluator(deps.db, ctx, requests)
+  const evaluator = preloaded?.evaluator ?? await loadPolicyEvaluator(deps.db, ctx, requests)
   return schema.views.filter((view) => permitted(evaluator.evaluate(viewRequest(ctx, view, 'view')))).map((view) => {
     const detail = publicView(schema, view)
     return { slug: detail.slug, name: detail.name, object_type: detail.object_type }
@@ -217,6 +223,7 @@ export async function saveView(
       if (isUnique(error)) failure(ErrorCode.SCHEMA_CONFLICT, 'View slug already exists')
       throw error
     }
+    clearRequestSchemaVersion(ctx)
     const latest = await loadSchema(deps.db, ctx.tenant)
     const saved = latest.viewsById.get(id)
     if (saved === undefined) failure(ErrorCode.SCHEMA_CONFLICT, 'Saved view is missing from schema')

@@ -61,6 +61,7 @@ export type LoadedSchema = Readonly<{
   matchingRulesByObjectTypeId: ReadonlyMap<string, readonly LoadedMatchingRule[]>
   replacementMatchingRulesByObjectTypeId: ReadonlyMap<string, readonly LoadedMatchingRule[]>
   backingRelationsByAttributeId: ReadonlyMap<string, LoadedRelationType>
+  backingRelationsByObjectTypeId: ReadonlyMap<string, readonly LoadedRelationType[]>
   resolveBackingRelation: (
     objectTypeSlug: string,
     attributeSlug: string,
@@ -336,6 +337,19 @@ function buildSchema(
     }
   }
   const backingRelationsByAttributeId = new ImmutableMap(backingRelations)
+  const backingByObjectType = new Map<string, LoadedRelationType[]>()
+  for (const relationType of relationTypes) {
+    if (relationType.fromObjectTypeId === null || relationType.projectionAttributeSlug === null) continue
+    let list = backingByObjectType.get(relationType.fromObjectTypeId)
+    if (list === undefined) {
+      list = []
+      backingByObjectType.set(relationType.fromObjectTypeId, list)
+    }
+    list.push(relationType)
+  }
+  const backingRelationsByObjectTypeId = new ImmutableMap(
+    [...backingByObjectType.entries()].map(([id, list]) => pair(id, Object.freeze(list))),
+  )
   const resolveBackingRelation = (
     objectTypeSlug: string,
     attributeSlug: string,
@@ -373,6 +387,7 @@ function buildSchema(
     matchingRulesByObjectTypeId,
     replacementMatchingRulesByObjectTypeId,
     backingRelationsByAttributeId,
+    backingRelationsByObjectTypeId,
     resolveBackingRelation,
   }
   return Object.freeze(loaded)
@@ -400,10 +415,8 @@ export async function loadSchemaFromSource(
   throw schemaConflict('schema_version_changed_during_load')
 }
 
-export async function loadSchema(
-  db: Db, tenant: TenantRef, options: { useCache?: boolean } = {},
-): Promise<LoadedSchema> {
-  const source: SchemaLoadSource = {
+function prismaSchemaSource(db: Db): SchemaLoadSource {
+  return {
     readVersion: (target) => db.team.findFirst({
       where: { id: target.teamId, organizationId: target.organizationId },
       select: { id: true, schemaVersion: true },
@@ -449,7 +462,17 @@ export async function loadSchema(
       return { objectTypes, relationTypes, pipelines, lists, views, matchingRules }
     },
   }
-  return loadSchemaFromSource(source, tenant, options)
+}
+
+export async function loadSchema(
+  db: Db, tenant: TenantRef, options: { useCache?: boolean; knownSchemaVersion?: number } = {},
+): Promise<LoadedSchema> {
+  if (options.useCache !== false && options.knownSchemaVersion !== undefined) {
+    const key = cacheKey(tenant.teamId, options.knownSchemaVersion)
+    const existing = cache.get(key)
+    if (existing !== undefined) return touchCached(key, existing)
+  }
+  return loadSchemaFromSource(prismaSchemaSource(db), tenant, options)
 }
 
 export async function loadSchemaForMatchingBootstrap(
@@ -457,50 +480,8 @@ export async function loadSchemaForMatchingBootstrap(
   tenant: TenantRef,
   generationId: string,
 ): Promise<LoadedSchema> {
-  const source: SchemaLoadSource = {
-    readVersion: (target) => db.team.findFirst({
-      where: { id: target.teamId, organizationId: target.organizationId },
-      select: { id: true, schemaVersion: true },
-    }),
-    readMetadata: async (target) => {
-      const activeWhere = { ...tenantWhere(target), archivedAt: null }
-      const [objectTypes, relationTypes, pipelines, lists, views, matchingRules] = await Promise.all([
-        db.objectType.findMany({
-          where: activeWhere,
-          include: {
-            attributes: {
-              where: tenantWhere(target),
-              include: { derivation: { include: { dependencies: true } } },
-              orderBy: { position: 'asc' },
-            },
-            attributeGroups: { where: tenantWhere(target), orderBy: { position: 'asc' } },
-          },
-          orderBy: { slug: 'asc' },
-        }),
-        db.relationType.findMany({ where: activeWhere, orderBy: { slug: 'asc' } }),
-        db.pipeline.findMany({
-          where: activeWhere,
-          include: { stages: { where: tenantWhere(target), orderBy: [{ position: 'asc' }, { slug: 'asc' }] } },
-          orderBy: { slug: 'asc' },
-        }),
-        db.list.findMany({
-          where: tenantWhere(target),
-          include: {
-            attributes: {
-              where: { ...tenantWhere(target), archivedAt: null },
-              orderBy: { position: 'asc' },
-            },
-          },
-          orderBy: { slug: 'asc' },
-        }),
-        db.view.findMany({ where: tenantWhere(target), orderBy: { slug: 'asc' } }),
-        db.matchingRule.findMany({
-          where: tenantWhere(target), include: { generation: true },
-          orderBy: [{ objectTypeId: 'asc' }, { position: 'asc' }],
-        }),
-      ])
-      return { objectTypes, relationTypes, pipelines, lists, views, matchingRules }
-    },
-  }
-  return loadSchemaFromSource(source, tenant, { bootstrapGenerationId: generationId, useCache: false })
+  return loadSchemaFromSource(prismaSchemaSource(db), tenant, {
+    bootstrapGenerationId: generationId,
+    useCache: false,
+  })
 }

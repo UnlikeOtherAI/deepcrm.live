@@ -266,6 +266,10 @@ describe('record query service', () => {
           policyLoads += 1
           return query(args)
         } },
+        async $queryRaw({ args, query }) {
+          if (JSON.stringify(args).includes('FROM policy_rules')) policyLoads += 1
+          return query(args)
+        },
         recordLink: { async findMany({ args, query }) {
           linkLoads += 1
           return query(args)

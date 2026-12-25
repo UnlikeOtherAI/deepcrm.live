@@ -7,18 +7,22 @@ import {
   type AttributeSpec as AttributeSpecValue,
   onBehalfOfUserId,
 } from '@deepcrm/schemas'
-import { getAttributeType, loadSchema, validateRecordData, type LoadedList,
+import { loadSchema, validateRecordData, type LoadedList,
   type LoadedObjectType, type LoadedSchema } from '@deepcrm/schema-engine'
 import { Prisma, tenantWhere, type Db, type PolicyAction } from '@deepcrm/db'
 
 import type { AppDeps } from '../deps.js'
+import { clearRequestSchemaVersion, loadRequestSchema } from './context.js'
 import { getManyRecords } from './record-collection.js'
 import { selectedObjectType } from './record-query-authorization.js'
 import type { RecordOut } from './redact.js'
-import { checkPolicy, loadPolicyEvaluator, type PolicyRequest, type PolicyScopeRef } from './policy.js'
+import {
+  checkPolicy, loadPolicyEvaluator, type PolicyEvaluator, type PolicyRequest, type PolicyScopeRef,
+} from './policy.js'
 import { recordBoundary } from './record-boundary.js'
 import { requireVisibleRecord } from './record-visibility.js'
 import { enqueueDynamicListRefresh } from './record-mutation-effects.js'
+import { configInput, defaultJson, jsonInput } from './list-attribute-config.js'
 import { dynamicStatus, presentList, recordAccess, type DynamicListStatus,
   type ListDetail } from './list-presenters.js'
 
@@ -37,7 +41,6 @@ export type ListEntriesResult = {
   list: { kind: 'static' | 'dynamic'; refresh_state: 'ready' | 'refreshing' | 'failed'; evaluation_version: number }
 }
 type VisibleEntryRow = { id: string; recordId: string; data: unknown; position: number }
-type MutableJsonObject = { [key: string]: Prisma.InputJsonValue | null }
 type ListTx = Pick<Db, '$queryRaw' | '$executeRaw' | 'auditLog' | 'policyRule' | 'team' | 'list' | 'attribute' | 'listEntry' | 'queueJob'>
 
 function failure(code: typeof ErrorCode.NOT_FOUND | typeof ErrorCode.SCHEMA_CONFLICT, message: string): never {
@@ -138,60 +141,20 @@ async function bumpVersion(tx: ListTx, ctx: ActorContext): Promise<void> {
   if (updated.count !== 1) failure(ErrorCode.SCHEMA_CONFLICT, 'Tenant schema does not exist')
 }
 
-function configInput(spec: AttributeSpecValue): Prisma.InputJsonObject {
-  const definition = getAttributeType(spec.type)
-  const raw = Object.fromEntries(Object.entries(spec.config ?? {}).filter(([key]) => key !== 'type'))
-  const config = definition.configSchema.safeParse(raw)
-  if (!config.success) {
-    throw new ServiceError(ErrorCode.VALIDATION_FAILED, 'List attribute config is invalid', {
-      issues: [{ path: `/attributes/${spec.slug}/config`, message: 'Invalid attribute config' }],
-    })
-  }
-  if (spec.is_multi && !definition.supportsMulti) failure(ErrorCode.SCHEMA_CONFLICT, 'List attribute cannot be multi-valued')
-  if (spec.is_unique || spec.is_indexed) failure(ErrorCode.SCHEMA_CONFLICT, 'List entry attributes cannot be unique or indexed')
-  if (spec.type === 'record_reference' || spec.type === 'timestamp_system') {
-    failure(ErrorCode.SCHEMA_CONFLICT, 'List entry attribute type is not supported')
-  }
-  if (spec.default_value !== undefined) {
-    const values = spec.is_multi && Array.isArray(spec.default_value) ? spec.default_value : [spec.default_value]
-    if (values.some((value) => !definition.valueSchema(config.data).safeParse(value).success)) {
-      throw new ServiceError(ErrorCode.VALIDATION_FAILED, 'List attribute default is invalid')
-    }
-  }
-  return jsonInput(config.data)
-}
-
-function nestedJson(value: unknown): Prisma.InputJsonValue | null {
-  if (value === null || typeof value === 'string' || typeof value === 'boolean') return value
-  if (typeof value === 'number' && Number.isFinite(value)) return value
-  if (Array.isArray(value)) return value.map(nestedJson)
-  if (typeof value === 'object') {
-    const result: MutableJsonObject = {}
-    for (const [key, child] of Object.entries(value)) result[key] = nestedJson(child)
-    return result
-  }
-  throw new ServiceError(ErrorCode.VALIDATION_FAILED, 'List attribute JSON is invalid')
-}
-
-function jsonInput(value: unknown): MutableJsonObject {
-  if (value === null || Array.isArray(value) || typeof value !== 'object') {
-    throw new ServiceError(ErrorCode.VALIDATION_FAILED, 'List attribute config is invalid')
-  }
-  const result: MutableJsonObject = {}
-  for (const [key, child] of Object.entries(value)) result[key] = nestedJson(child)
-  return result
-}
-
-function defaultJson(value: unknown): Prisma.InputJsonValue | typeof Prisma.JsonNull {
-  const result = nestedJson(value)
-  return result === null ? Prisma.JsonNull : result
+async function withLiveDynamicList(deps: AppDeps, ctx: ActorContext, list: LoadedList): Promise<LoadedList> {
+  if (list.kind !== 'dynamic') return list
+  const live = await deps.db.list.findFirst({
+    where: { ...tenantWhere(ctx.tenant), id: list.id },
+    select: { refreshState: true, refreshErrorCode: true, lastEvaluatedAt: true, evaluationVersion: true },
+  })
+  return live === null ? list : { ...list, ...live }
 }
 
 async function activeList(deps: AppDeps, ctx: ActorContext, slug: string): Promise<[LoadedSchema, LoadedList]> {
-  const schema = await loadSchema(deps.db, ctx.tenant, { useCache: false })
+  const schema = await loadRequestSchema(deps, ctx)
   const list = schema.listsBySlug.get(slug)
   if (list === undefined) failure(ErrorCode.NOT_FOUND, 'List not found')
-  return [schema, list]
+  return [schema, await withLiveDynamicList(deps, ctx, list)]
 }
 
 export async function getList(deps: AppDeps, ctx: ActorContext, slug: string): Promise<ListDetail> {
@@ -200,20 +163,38 @@ export async function getList(deps: AppDeps, ctx: ActorContext, slug: string): P
   return presentList(deps, ctx, schema, list)
 }
 
-export async function listLists(deps: AppDeps, ctx: ActorContext) {
-  const schema = await loadSchema(deps.db, ctx.tenant, { useCache: false })
+export async function listLists(
+  deps: AppDeps,
+  ctx: ActorContext,
+  preloaded?: { schema?: LoadedSchema; evaluator?: PolicyEvaluator },
+) {
+  const schema = preloaded?.schema ?? await loadRequestSchema(deps, ctx)
+  if (schema.lists.length === 0) return []
   const requests = schema.lists.map((list) => listRequest(ctx, list, 'view'))
-  const evaluator = await loadPolicyEvaluator(deps.db, ctx, requests)
+  const hasDynamic = schema.lists.some((list) => list.kind === 'dynamic')
+  const [evaluator, liveDynamic] = await Promise.all([
+    preloaded?.evaluator !== undefined
+      ? Promise.resolve(preloaded.evaluator)
+      : loadPolicyEvaluator(deps.db, ctx, requests),
+    hasDynamic
+      ? deps.db.list.findMany({
+        where: { ...tenantWhere(ctx.tenant), kind: 'dynamic' },
+        select: { id: true, refreshState: true, evaluationVersion: true },
+      })
+      : Promise.resolve([]),
+  ])
+  const liveById = new Map(liveDynamic.map((row) => [row.id, row]))
   return schema.lists.filter((list) => permitted(evaluator.evaluate(listRequest(ctx, list, 'view')))).map((list) => {
     const objectType = list.objectTypeId === null ? null : schema.objectTypesById.get(list.objectTypeId)
     if (list.objectTypeId !== null && objectType === undefined) failure(ErrorCode.SCHEMA_CONFLICT, 'List object type is not active')
+    const live = liveById.get(list.id)
     return {
       slug: list.slug,
       name: list.name,
       kind: list.kind,
       object_type: objectType?.slug ?? null,
-      refresh_state: list.refreshState,
-      evaluation_version: list.evaluationVersion,
+      refresh_state: live?.refreshState ?? list.refreshState,
+      evaluation_version: live?.evaluationVersion ?? list.evaluationVersion,
     }
   })
 }
@@ -271,7 +252,8 @@ export async function createList(
       if (isUnique(error)) failure(ErrorCode.SCHEMA_CONFLICT, 'List slug or attribute slug already exists')
       throw error
     }
-    const latest = await loadSchema(deps.db, ctx.tenant, { useCache: false })
+    clearRequestSchemaVersion(ctx)
+    const latest = await loadSchema(deps.db, ctx.tenant)
     const created = latest.listsById.get(id)
     if (created === undefined) failure(ErrorCode.SCHEMA_CONFLICT, 'Created list is missing from schema')
     return presentList(deps, ctx, latest, created)
@@ -302,7 +284,8 @@ export async function updateList(deps: AppDeps, ctx: ActorContext, input: Update
       }
       await audit(deps, tx, ctx, 'crm_list_update', 'list', list.id, 'success')
     })
-    const latest = await loadSchema(deps.db, ctx.tenant, { useCache: false })
+    clearRequestSchemaVersion(ctx)
+    const latest = await loadSchema(deps.db, ctx.tenant)
     const updated = latest.listsById.get(list.id)
     if (updated === undefined) failure(ErrorCode.SCHEMA_CONFLICT, 'Updated list is missing from schema')
     return presentList(deps, ctx, latest, updated)

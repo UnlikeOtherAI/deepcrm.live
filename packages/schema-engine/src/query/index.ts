@@ -4,7 +4,7 @@ export {
   type CompiledQuery,
   type RecordSetInput,
 } from './compile.js'
-export { queryRecords } from './run.js'
+export { countQueryRecords, queryRecords } from './run.js'
 export type {
   QueryCursorState,
   QueryFilter,

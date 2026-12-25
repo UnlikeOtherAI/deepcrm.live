@@ -108,6 +108,11 @@ describe('record inline-link security and metadata', () => {
             return query(args)
           },
         },
+        async $queryRaw({ args, query }) {
+          const text = JSON.stringify(args)
+          if (text.includes('FROM policy_rules') && text.includes('"link"')) linkPolicyReads += 1
+          return query(args)
+        },
       },
     })
     const result = await createRecord(linkDeps(observed), linkContext(target.tenant, userId), {

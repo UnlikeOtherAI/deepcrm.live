@@ -6,7 +6,7 @@ import { getAttributeType } from '../attribute-types/index.js'
 import { qualityFilterPredicate } from '../quality/report.js'
 import { canonicalJson, canonicalJsonValue, type JsonValue } from '../records/json.js'
 import type { LoadedAttribute, LoadedObjectType, LoadedRelationType, LoadedSchema } from '../schema/load.js'
-import { attributeReadAccess, rowAccess } from '../records/visibility.js'
+import { attributeReadAccess, rowAccess, type QueryPolicyHints } from '../records/visibility.js'
 import type { QueryCursorState, QueryFilter, QueryInput, QueryOperator, QuerySort } from './types.js'
 
 export type CompiledQuery = { sql: Prisma.Sql; countSql: Prisma.Sql }
@@ -14,6 +14,7 @@ export type RecordSetInput = {
   recordState?: 'active' | 'deleted'
   filter?: QueryFilter
   attributes?: readonly LoadedAttribute[]
+  policyHints?: QueryPolicyHints
 }
 type SortKey = {
   expression: Prisma.Sql
@@ -432,8 +433,8 @@ export function compileRecordSet(
   const filter = input.filter === undefined
     ? Prisma.empty
     : Prisma.sql` AND ${filters(schema, objectType, input.filter, ctx)}`
-  return Prisma.sql`${rowAccess(tenant, ctx, objectType, input.recordState)}${
-    attributeReadAccess(tenant, ctx, objectType, [...attributes.values()])
+  return Prisma.sql`${rowAccess(tenant, ctx, objectType, input.recordState, input.policyHints)}${
+    attributeReadAccess(tenant, ctx, objectType, [...attributes.values()], input.policyHints)
   }${filter}`
 }
 
@@ -450,6 +451,7 @@ export function compileQuery(
   const base = compileRecordSet(tenant, ctx, schema, objectType, {
     ...(input.filter === undefined ? {} : { filter: input.filter }),
     ...(input.recordState === undefined ? {} : { recordState: input.recordState }),
+    ...(input.policyHints === undefined ? {} : { policyHints: input.policyHints }),
     attributes: keys.flatMap((key) => key.attribute === undefined ? [] : [key.attribute]),
   })
   const fields = Prisma.sql`r.id, r.object_type_id AS "objectTypeId", r.data, r.display_name AS "displayName", r.owner_type AS "ownerType", r.owner_id AS "ownerId", r.visibility, r.created_on_behalf_of AS "createdOnBehalfOf", r.origin, r.version, r.last_activity_at AS "lastActivityAt", r.created_at AS "createdAt", r.updated_at AS "updatedAt", r.deleted_at AS "deletedAt"`

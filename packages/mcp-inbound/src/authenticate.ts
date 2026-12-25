@@ -1,5 +1,5 @@
 import { PrincipalSchema, type Principal } from '@deepcrm/schemas'
-import { appKeys, verifyAppKey, type AppRegistration, type AppRegistry } from './app-key.js'
+import { verifyRegistryAppKey, type AppRegistration, type AppRegistry } from './app-key.js'
 import { readInboundHeaders } from './headers.js'
 import { bindsInvocation, verifyNessieContext, type NessieContext } from './nessie-context.js'
 import { devPrincipal } from './principal.js'
@@ -142,7 +142,7 @@ export async function authenticate(
   const headers = readInboundHeaders(rawHeaders)
   if (headers.bearer === undefined) return failure('missing_bearer')
 
-  const appName = verifyAppKey(appKeys(options.apps), headers.bearer)
+  const appName = verifyRegistryAppKey(options.apps, headers.bearer)
   if (appName === null) {
     if (options.directClients !== true) return failure('invalid_app_key')
     return authenticateDirect(headers.bearer, options)
@@ -158,12 +158,17 @@ export async function authenticate(
   }
   if (contextToken === undefined) return failure('missing_context')
 
-  let delegation
-  try {
-    delegation = await verifyUoaDelegation(headers.delegation, options.uoa)
-  } catch {
-    return failure('invalid_delegation')
-  }
+  // Verify delegation and context signatures concurrently; inspect outcomes in
+  // the exact contract order so failure reasons remain unchanged.
+  const [delegationOutcome, context] = await Promise.all([
+    verifyUoaDelegation(headers.delegation, options.uoa).then(
+      (value) => ({ ok: true as const, value }),
+      () => ({ ok: false as const }),
+    ),
+    readContext(contextToken, app, options),
+  ])
+  if (!delegationOutcome.ok) return failure('invalid_delegation')
+  const delegation = delegationOutcome.value
 
   if (
     delegation.source_domain !== app.sourceDomain
@@ -172,7 +177,6 @@ export async function authenticate(
     return failure('caller_mismatch')
   }
 
-  const context = await readContext(contextToken, app, options)
   if (context === null) return failure('invalid_context')
   // A subject attestation acts for nobody; beside a delegation it is never
   // read as either the person or the subject.

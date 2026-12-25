@@ -26,7 +26,6 @@ import {
   requireOnBehalfOf,
 } from '@deepcrm/schemas'
 import type { AppDeps } from '../../deps.js'
-import { listLists, listViews } from '../../services/lists.js'
 import {
   applySchemaTemplate,
   archiveSchemaAttributeGroup,
@@ -40,6 +39,7 @@ import {
   defineSchemaRelation,
   derivedRefreshStatus,
   getSchema,
+  getSchemaOverview,
   previewSchemaAttributeArchive,
   previewSchemaObjectArchive,
   previewSchemaRelationArchive,
@@ -58,8 +58,8 @@ import {
   presentSchema,
 } from '../schema-presenters.js'
 import { inputRequired, verifyRequestState, type MrtrInput } from './input-required.js'
-import { withApproval } from './approval.js'
-import { defineTool } from './register.js'
+import { withStaticApproval } from './approval.js'
+import { defineStaticTool, type StaticToolRegistry } from './register.js'
 import { ok } from './result.js'
 
 function jsonResult<T extends Record<string, unknown>>(value: T) {
@@ -137,35 +137,33 @@ function confirmedOrChallenge(
   return undefined
 }
 
-async function latestSchema(deps: AppDeps, ctx: ActorContext) {
-  return getSchema(deps, ctx)
-}
+const latestSchema = (deps: AppDeps, ctx: ActorContext) => getSchema(deps, ctx, undefined, { refreshVersion: true })
 
-export function registerSchemaTools(server: Parameters<typeof defineTool>[0], ctx: ActorContext, deps: AppDeps): void {
-  defineTool(server, {
+export function registerSchemaTools(registry: StaticToolRegistry): void {
+  defineStaticTool(registry, {
     name: 'crm_schema_get', title: 'Read workspace model', group: 'schema', access: 'standard',
     description: 'Get the workspace data model and visible saved views. Call this first in a session; cache by schema_version. Pass object_type for full field detail, including one example value per attribute to copy when writing.',
     input: CrmSchemaGet.in.shape,
-    handler: async (args) => {
-      const schema = await latestSchema(deps, ctx)
+    handler: async (args, _mrtr, _extra, { deps, ctx }) => {
       if (args.object_type === undefined) {
-        const [lists, views] = await Promise.all([listLists(deps, ctx), listViews(deps, ctx)])
+        const { schema, lists, views } = await getSchemaOverview(deps, ctx)
         return jsonResult(presentSchema(schema, lists, views))
       }
+      const schema = await getSchema(deps, ctx)
       const objectType = schema.objectTypesBySlug.get(args.object_type)
       if (objectType === undefined) throw new ServiceError(ErrorCode.UNKNOWN_OBJECT_TYPE, 'Unknown object type')
       return jsonResult(presentObjectType(schema, objectType))
     },
   })
 
-  defineTool(server, {
+  defineStaticTool(registry, {
     name: 'crm_object_type_define', title: 'Define object type', group: 'schema', access: 'explicit',
     description: 'Create a custom object type (a new kind of record, e.g. "subscription"). Attributes can be added now or later with crm_attribute_define.',
     input: CrmObjectTypeDefine.in.shape,
-    handler: withApproval(deps, ctx, 'crm_object_type_define', CrmObjectTypeDefine.in.shape, {
+    handler: withStaticApproval('crm_object_type_define', CrmObjectTypeDefine.in.shape, {
       resourceType: 'schema',
       message: (args) => `Approve defining object type '${args.slug}'? Requires an admin.`,
-    }, async (args, _mrtr, approval) => {
+    }, async (args, _mrtr, { deps, ctx }, approval) => {
       await defineSchemaObjectWithAttributes(deps, ctx, {
         slug: args.slug,
         singularName: args.singular_name,
@@ -182,11 +180,11 @@ export function registerSchemaTools(server: Parameters<typeof defineTool>[0], ct
     }),
   })
 
-  defineTool(server, {
+  defineStaticTool(registry, {
     name: 'crm_object_type_update', title: 'Update object type', group: 'schema', access: 'explicit',
     description: 'Rename or re-describe an object type, or change its primary attribute.',
     input: CrmObjectTypeUpdate.in.shape,
-    handler: async (args) => {
+    handler: async (args, _mrtr, _extra, { deps, ctx }) => {
       await updateSchemaObject(deps, ctx, args.object_type, {
         singularName: args.singular_name,
         pluralName: args.plural_name,
@@ -201,15 +199,15 @@ export function registerSchemaTools(server: Parameters<typeof defineTool>[0], ct
     },
   })
 
-  defineTool(server, {
+  defineStaticTool(registry, {
     name: 'crm_object_type_archive', title: 'Archive object type', group: 'schema', access: 'explicit',
     description: 'Archive a custom object type. Records are kept but hidden; MRTR confirmation states the record count.',
     input: CrmObjectTypeArchive.in.shape,
-    handler: withApproval(deps, ctx, 'crm_object_type_archive', CrmObjectTypeArchive.in.shape, {
+    handler: withStaticApproval('crm_object_type_archive', CrmObjectTypeArchive.in.shape, {
       resourceType: 'schema',
       reason: (args) => args.reason,
       message: (args) => `Approve archiving object type '${args.object_type}'? Requires an admin.`,
-    }, async (args, mrtr, approval) => {
+    }, async (args, mrtr, { deps, ctx }, approval) => {
       const impact = await previewSchemaObjectArchive(deps, ctx, args.object_type)
       if (impact.records > 0 && approval === undefined) {
         const pending = confirmedOrChallenge(deps, ctx, 'crm_object_type_archive', args, (
@@ -222,14 +220,14 @@ export function registerSchemaTools(server: Parameters<typeof defineTool>[0], ct
     }),
   })
 
-  defineTool(server, {
+  defineStaticTool(registry, {
     name: 'crm_attribute_define', title: 'Define attribute', group: 'schema', access: 'explicit',
     description: 'Add an attribute (field) to an object type. Use record_reference to relate to other object types. Unique attributes enable crm_record_assert. JSON schemas support format: date for real Gregorian dates.',
     input: CrmAttributeDefine.in.shape,
-    handler: withApproval(deps, ctx, 'crm_attribute_define', CrmAttributeDefine.in.shape, {
+    handler: withStaticApproval('crm_attribute_define', CrmAttributeDefine.in.shape, {
       resourceType: 'schema',
       message: (args) => `Approve defining attribute '${args.slug}' on '${args.object_type}'? Requires an admin.`,
-    }, async (args, _mrtr, approval) => {
+    }, async (args, _mrtr, { deps, ctx }, approval) => {
       await defineSchemaAttribute(deps, ctx, {
         objectType: args.object_type,
         slug: args.slug,
@@ -248,11 +246,11 @@ export function registerSchemaTools(server: Parameters<typeof defineTool>[0], ct
     }),
   })
 
-  defineTool(server, {
+  defineStaticTool(registry, {
     name: 'crm_attribute_update', title: 'Update attribute', group: 'schema', access: 'explicit',
     description: 'Change an attribute name, description, options, required/indexed/sensitivity flags. Type, slug and is_multi are immutable. Tightening may require MRTR; normalize-affecting config changes require a key-recompute backfill; sensitivity raises trigger a reindex Task.',
     input: CrmAttributeUpdate.in.shape,
-    handler: async (args) => {
+    handler: async (args, _mrtr, _extra, { deps, ctx }) => {
       await updateSchemaAttribute(deps, ctx, args.object_type, args.attribute, {
         name: args.name,
         description: args.description,
@@ -268,14 +266,14 @@ export function registerSchemaTools(server: Parameters<typeof defineTool>[0], ct
     },
   })
 
-  defineTool(server, {
+  defineStaticTool(registry, {
     name: 'crm_derived_attribute_define', title: 'Define derived attribute', group: 'schema', access: 'explicit',
     description: 'Define a read-only derived attribute using a bounded formula, rollup, relation sync, or score definition. Values are materialized; direct record writes fail.',
     input: CrmDerivedAttributeDefine.in.shape,
-    handler: withApproval(deps, ctx, 'crm_derived_attribute_define', CrmDerivedAttributeDefine.in.shape, {
+    handler: withStaticApproval('crm_derived_attribute_define', CrmDerivedAttributeDefine.in.shape, {
       resourceType: 'schema',
       message: (args) => `Approve defining derived attribute '${args.slug}' on '${args.object_type}'? Requires an admin.`,
-    }, async (args, _mrtr, approval) => {
+    }, async (args, _mrtr, { deps, ctx }, approval) => {
       await defineSchemaDerivedAttribute(deps, ctx, {
         objectType: args.object_type,
         slug: args.slug,
@@ -293,11 +291,11 @@ export function registerSchemaTools(server: Parameters<typeof defineTool>[0], ct
     }),
   })
 
-  defineTool(server, {
+  defineStaticTool(registry, {
     name: 'crm_derived_attribute_update', title: 'Update derived attribute', group: 'schema', access: 'explicit',
     description: 'Update a derived attribute definition or metadata. Definition changes mark refresh pending and may change materialized values after worker refresh.',
     input: CrmDerivedAttributeUpdate.in.shape,
-    handler: async (args) => {
+    handler: async (args, _mrtr, _extra, { deps, ctx }) => {
       await updateSchemaDerivedAttribute(deps, ctx, args.object_type, args.attribute, {
         name: args.name,
         description: args.description,
@@ -310,11 +308,11 @@ export function registerSchemaTools(server: Parameters<typeof defineTool>[0], ct
     },
   })
 
-  defineTool(server, {
+  defineStaticTool(registry, {
     name: 'crm_derived_refresh_status', title: 'Check derived refresh status', group: 'schema', access: 'standard',
     description: 'Read compact refresh state for derived attributes. Use after writes or definition changes to see pending, refreshing, ready, or failed materialization.',
     input: CrmDerivedRefreshStatus.in.shape,
-    handler: async (args) => {
+    handler: async (args, _mrtr, _extra, { deps, ctx }) => {
       const result = await derivedRefreshStatus(deps, ctx, {
         objectType: args.object_type,
         attribute: args.attribute,
@@ -330,15 +328,15 @@ export function registerSchemaTools(server: Parameters<typeof defineTool>[0], ct
     },
   })
 
-  defineTool(server, {
+  defineStaticTool(registry, {
     name: 'crm_attribute_archive', title: 'Archive attribute', group: 'schema', access: 'explicit',
     description: 'Archive an attribute; values are retained in history. MRTR confirmation states how many records carry a value.',
     input: CrmAttributeArchive.in.shape,
-    handler: withApproval(deps, ctx, 'crm_attribute_archive', CrmAttributeArchive.in.shape, {
+    handler: withStaticApproval('crm_attribute_archive', CrmAttributeArchive.in.shape, {
       resourceType: 'schema',
       reason: (args) => args.reason,
       message: (args) => `Approve archiving attribute '${args.attribute}'? Requires an admin.`,
-    }, async (args, mrtr, approval) => {
+    }, async (args, mrtr, { deps, ctx }, approval) => {
       const impact = await previewSchemaAttributeArchive(deps, ctx, args.object_type, args.attribute)
       if (impact.recordsWithValues > 0 && approval === undefined) {
         const pending = confirmedOrChallenge(deps, ctx, 'crm_attribute_archive', args, (
@@ -353,14 +351,14 @@ export function registerSchemaTools(server: Parameters<typeof defineTool>[0], ct
     }),
   })
 
-  defineTool(server, {
+  defineStaticTool(registry, {
     name: 'crm_attribute_group_define', title: 'Define attribute group', group: 'schema', access: 'explicit',
     description: 'Create ordered display metadata for attributes on an object type. Optionally assigns existing fields to the group; record values and visibility rules are unchanged.',
     input: CrmAttributeGroupDefine.in.shape,
-    handler: withApproval(deps, ctx, 'crm_attribute_group_define', CrmAttributeGroupDefine.in.shape, {
+    handler: withStaticApproval('crm_attribute_group_define', CrmAttributeGroupDefine.in.shape, {
       resourceType: 'schema',
       message: (args) => `Approve defining attribute group '${args.slug}' on '${args.object_type}'? Requires an admin.`,
-    }, async (args, _mrtr, approval) => {
+    }, async (args, _mrtr, { deps, ctx }, approval) => {
       await defineSchemaAttributeGroup(deps, ctx, {
         objectType: args.object_type,
         slug: args.slug,
@@ -372,11 +370,11 @@ export function registerSchemaTools(server: Parameters<typeof defineTool>[0], ct
     }),
   })
 
-  defineTool(server, {
+  defineStaticTool(registry, {
     name: 'crm_attribute_group_reorder', title: 'Reorder attribute groups', group: 'schema', access: 'explicit',
     description: 'Replace the display order for all active attribute groups on an object type. Does not change field values, sensitivity, or visibility behavior.',
     input: CrmAttributeGroupReorder.in.shape,
-    handler: async (args) => {
+    handler: async (args, _mrtr, _extra, { deps, ctx }) => {
       await reorderSchemaAttributeGroups(deps, ctx, args.object_type, args.groups)
       const schema = await latestSchema(deps, ctx)
       const objectType = schema.objectTypesBySlug.get(args.object_type)
@@ -389,28 +387,28 @@ export function registerSchemaTools(server: Parameters<typeof defineTool>[0], ct
     },
   })
 
-  defineTool(server, {
+  defineStaticTool(registry, {
     name: 'crm_attribute_group_archive', title: 'Archive attribute group', group: 'schema', access: 'explicit',
     description: 'Archive an attribute display group and leave its fields active as ungrouped fields. Does not alter any stored record values.',
     input: CrmAttributeGroupArchive.in.shape,
-    handler: withApproval(deps, ctx, 'crm_attribute_group_archive', CrmAttributeGroupArchive.in.shape, {
+    handler: withStaticApproval('crm_attribute_group_archive', CrmAttributeGroupArchive.in.shape, {
       resourceType: 'schema',
       reason: (args) => args.reason,
       message: (args) => `Approve archiving attribute group '${args.group}'? Requires an admin.`,
-    }, async (args, _mrtr, approval) => {
+    }, async (args, _mrtr, { deps, ctx }, approval) => {
       await archiveSchemaAttributeGroup(deps, ctx, args.object_type, args.group, args.reason, approval)
       return jsonResult({ archived: true })
     }),
   })
 
-  defineTool(server, {
+  defineStaticTool(registry, {
     name: 'crm_relation_type_define', title: 'Define relation type', group: 'schema', access: 'explicit',
     description: 'Define a named, typed relationship between object types (e.g. person —works_at→ company) with cardinality and optional attributes on the link itself. All four cardinalities are supported; a record_reference attribute owns exactly one backing relation, never shared.',
     input: CrmRelationTypeDefine.in.shape,
-    handler: withApproval(deps, ctx, 'crm_relation_type_define', CrmRelationTypeDefine.in.shape, {
+    handler: withStaticApproval('crm_relation_type_define', CrmRelationTypeDefine.in.shape, {
       resourceType: 'schema',
       message: (args) => `Approve defining relation type '${args.slug}'? Requires an admin.`,
-    }, async (args, _mrtr, approval) => {
+    }, async (args, _mrtr, { deps, ctx }, approval) => {
       await defineSchemaRelation(deps, ctx, {
         slug: args.slug,
         fromObjectType: args.from_object_type,
@@ -429,11 +427,11 @@ export function registerSchemaTools(server: Parameters<typeof defineTool>[0], ct
     }),
   })
 
-  defineTool(server, {
+  defineStaticTool(registry, {
     name: 'crm_relation_type_update', title: 'Update relation type', group: 'schema', access: 'explicit',
     description: 'Update relation metadata, edge attributes, delete behavior or active-edge limits. Limit reductions that conflict with live data fail with relation/label/bound evidence only.',
     input: CrmRelationTypeUpdate.in.shape,
-    handler: async (args) => {
+    handler: async (args, _mrtr, _extra, { deps, ctx }) => {
       await updateSchemaRelation(deps, ctx, args.relation_type, {
         forwardName: args.forward_name,
         inverseName: args.inverse_name,
@@ -449,15 +447,15 @@ export function registerSchemaTools(server: Parameters<typeof defineTool>[0], ct
     },
   })
 
-  defineTool(server, {
+  defineStaticTool(registry, {
     name: 'crm_relation_type_archive', title: 'Archive relation type', group: 'schema', access: 'explicit',
     description: 'Archive a relation type; links are kept but inactive.',
     input: CrmRelationTypeArchive.in.shape,
-    handler: withApproval(deps, ctx, 'crm_relation_type_archive', CrmRelationTypeArchive.in.shape, {
+    handler: withStaticApproval('crm_relation_type_archive', CrmRelationTypeArchive.in.shape, {
       resourceType: 'schema',
       reason: (args) => args.reason,
       message: (args) => `Approve archiving relation type '${args.relation_type}'? Requires an admin.`,
-    }, async (args, mrtr, approval) => {
+    }, async (args, mrtr, { deps, ctx }, approval) => {
       const impact = await previewSchemaRelationArchive(deps, ctx, args.relation_type)
       if (impact.links > 0 && approval === undefined) {
         const pending = confirmedOrChallenge(deps, ctx, 'crm_relation_type_archive', args, (
@@ -470,21 +468,23 @@ export function registerSchemaTools(server: Parameters<typeof defineTool>[0], ct
     }),
   })
 
-  defineTool(server, {
+  defineStaticTool(registry, {
     name: 'crm_matching_rule_set', title: 'Set matching rules', group: 'schema', access: 'explicit',
     description: 'Replace duplicate rules for an object type. Existing live data may require an internal backfill; until collision-free activation, the old generation remains effective. Re-call to inspect; set retry_backfill only after resolving reported collisions or a terminal job failure/cancel.',
     input: CrmMatchingRuleSet.in.shape,
-    handler: async (args) => jsonResult(await replaceSchemaMatchingRules(deps, ctx, args.object_type, {
-      rules: args.rules,
-      retryBackfill: args.retry_backfill,
-    })),
+    handler: async (args, _mrtr, _extra, { deps, ctx }) => jsonResult(
+      await replaceSchemaMatchingRules(deps, ctx, args.object_type, {
+        rules: args.rules,
+        retryBackfill: args.retry_backfill,
+      }),
+    ),
   })
 
-  defineTool(server, {
+  defineStaticTool(registry, {
     name: 'crm_template_apply', title: 'Apply schema template', group: 'schema', access: 'explicit',
     description: 'Apply a schema template by slug (see crm://templates), e.g. standard_crm, standard_sales, standard_service, or standard_commerce. Idempotent: existing slugs untouched. Unknown slug ⇒ UNKNOWN_TEMPLATE {available}.',
     input: CrmTemplateApply.in.shape,
-    handler: async (args) => {
+    handler: async (args, _mrtr, _extra, { deps, ctx }) => {
       const result = await applySchemaTemplate(deps, ctx, args.template)
       return jsonResult({
         added: {

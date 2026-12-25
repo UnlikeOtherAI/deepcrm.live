@@ -385,19 +385,14 @@ export function projectLinksIntoData(
     position: number | null;
   }[],
 ): Record<string, JsonValue> {
+  if (links.length === 0) return {};
+  const objectType = schema.objectTypesBySlug.get(objectTypeSlug);
+  if (objectType === undefined) return {};
+  const backing = schema.backingRelationsByObjectTypeId.get(objectType.id);
+  if (backing === undefined || backing.length === 0) return {};
   const result: Record<string, JsonValue> = {};
-  for (const relationType of schema.relationTypes) {
-    if (
-      relationType.fromObjectTypeId === null ||
-      relationType.projectionAttributeSlug === null
-    )
-      continue;
-    const objectType = schema.objectTypesBySlug.get(objectTypeSlug);
-    if (
-      objectType === undefined ||
-      relationType.fromObjectTypeId !== objectType.id
-    )
-      continue;
+  for (const relationType of backing) {
+    if (relationType.projectionAttributeSlug === null) continue;
     const values = links
       .filter((link) => link.relationTypeId === relationType.id)
       .sort((left, right) => (left.position ?? -1) - (right.position ?? -1))

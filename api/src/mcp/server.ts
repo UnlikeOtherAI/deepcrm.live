@@ -34,7 +34,7 @@ import { registerQualityTools } from './tools/quality.js'
 import { registerComplianceTools } from './tools/compliance.js'
 import { registerConsentTools } from './tools/consent.js'
 import {
-  configureToolRuntime, logToolEntry, restrictToolRuntime, type ToolExposure,
+  logToolEntry, StaticToolRegistry, type ToolExposure,
 } from './tools/register.js'
 import { registerTaskMethods } from './tasks.js'
 
@@ -129,6 +129,15 @@ export function installTransportResultWrapper(transport: Transport, version: str
       await send(message, options)
       return
     }
+    const existingMeta = message.result._meta
+    if (
+      existingMeta !== undefined
+      && 'io.modelcontextprotocol/serverInfo' in existingMeta
+      && ('resultType' in message.result || 'taskId' in message.result || 'task' in message.result)
+    ) {
+      await send(message, options)
+      return
+    }
     await send({
       ...message,
       result: decorateResult(message.result, version, false, false),
@@ -137,6 +146,26 @@ export function installTransportResultWrapper(transport: Transport, version: str
 }
 
 const ALL_TOOLS: ToolExposure = { kind: 'all' }
+
+function buildStaticToolRegistry(): StaticToolRegistry {
+  const registry = new StaticToolRegistry()
+  registerSchemaTools(registry)
+  registerRecordTools(registry)
+  registerIntakeTools(registry)
+  registerContactPointTools(registry)
+  registerLinkTools(registry)
+  registerListTools(registry)
+  registerActivityTools(registry)
+  registerPipelineTools(registry)
+  registerIoTools(registry)
+  registerSearchTools(registry)
+  registerQualityTools(registry)
+  registerComplianceTools(registry)
+  registerConsentTools(registry)
+  return registry
+}
+
+const staticTools = buildStaticToolRegistry()
 
 export function buildMcpServer(
   ctx: ActorContext,
@@ -153,32 +182,16 @@ export function buildMcpServer(
     },
   )
   installResultWrappers(server, deps.version)
-  configureToolRuntime(server, {
-    requestId: ctx.requestId,
-    clock: () => deps.clock().getTime(),
-    log: logToolEntry,
-  })
-  if (exposure.kind === 'only') restrictToolRuntime(server, exposure.tool)
-
-  // Initialises the SDK's tools/list and tools/call handlers without exposing
-  // a placeholder capability. T22+ registers real tools into this same registry.
-  const bootstrap = server.registerTool('deepcrm-internal-bootstrap', {
-    description: 'Internal disabled registration used to initialise the MCP tool registry.',
-  }, async () => ({ content: [] }))
-  bootstrap.disable()
-  registerSchemaTools(server, ctx, deps)
-  registerRecordTools(server, ctx, deps)
-  registerIntakeTools(server, ctx, deps)
-  registerContactPointTools(server, ctx, deps)
-  registerLinkTools(server, ctx, deps)
-  registerListTools(server, ctx, deps)
-  registerActivityTools(server, ctx, deps)
-  registerPipelineTools(server, ctx, deps)
-  registerIoTools(server, ctx, deps)
-  registerSearchTools(server, ctx, deps)
-  registerQualityTools(server, ctx, deps)
-  registerComplianceTools(server, ctx, deps)
-  registerConsentTools(server, ctx, deps)
+  staticTools.attach(
+    server,
+    { ctx, deps },
+    {
+      requestId: ctx.requestId,
+      clock: () => deps.clock().getTime(),
+      log: logToolEntry,
+    },
+    exposure,
+  )
   // A subject-attested call runs its one tool and reads nothing else: no
   // resources, prompts or task methods are served to it.
   if (exposure.kind === 'all') {

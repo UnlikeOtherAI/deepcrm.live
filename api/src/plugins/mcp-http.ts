@@ -11,7 +11,8 @@ import type { AppDeps } from '../deps.js'
 import type { Env } from '../env.js'
 import { buildMcpServer, installTransportResultWrapper } from '../mcp/server.js'
 import type { ToolExposure } from '../mcp/tools/register.js'
-import { buildActorContext } from '../services/context.js'
+import { buildActorContext, buildActorContextFromResolution } from '../services/context.js'
+import { resolveCachedDelegatedAndRecordSeen } from '../services/tenancy.js'
 import {
   consumeSeenRequestId,
   consumeSubjectRequestId,
@@ -171,22 +172,29 @@ async function handleMcp(
     unauthorized(reply, env)
     return
   }
-  if (
-    principal.kind === 'delegated'
-    && await isFirstContact(deps, principal.uoaTeamId)
-    && !limiter.allow(principal.app, deps.clock().getTime())
-  ) {
-    await reply.code(429).header('Retry-After', '60').send({ error: 'provisioning_rate_limited' })
-    return
-  }
-
   // buildActorContext is the single tenancy-resolution seam: it provisions a
   // verified first-contact team for a person, and finds only an existing one
   // for a subject-attested call, before returning the request-scoped context.
   let ctx: Awaited<ReturnType<typeof buildActorContext>>
   try {
-    ctx = await buildActorContext(deps, principal, requestId)
-    if (principal.kind === 'delegated') await recordPrincipalSeen(deps.db, ctx, principal)
+    const now = deps.clock()
+    const cachedResolution = principal.kind === 'delegated'
+      ? await resolveCachedDelegatedAndRecordSeen(deps, principal, now)
+      : null
+    if (cachedResolution !== null) {
+      ctx = buildActorContextFromResolution(cachedResolution, principal, requestId, now)
+    } else {
+      if (
+        principal.kind === 'delegated'
+        && await isFirstContact(deps, principal.uoaTeamId)
+        && !limiter.allow(principal.app, deps.clock().getTime())
+      ) {
+        await reply.code(429).header('Retry-After', '60').send({ error: 'provisioning_rate_limited' })
+        return
+      }
+      ctx = await buildActorContext(deps, principal, requestId)
+      if (principal.kind === 'delegated') await recordPrincipalSeen(deps.db, ctx, principal)
+    }
     if (
       env.REQUIRE_AUTH
       && invocation !== undefined

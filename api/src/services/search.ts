@@ -1,9 +1,9 @@
 import {
   hybridSearch,
   keywordSearch,
-  loadSchema,
   semanticSearch,
   type LoadedObjectType,
+  type LoadedSchema,
 } from '@deepcrm/schema-engine'
 import {
   CrmSearch,
@@ -14,6 +14,8 @@ import {
 } from '@deepcrm/schemas'
 
 import type { AppDeps } from '../deps.js'
+import { loadRequestSchema } from './context.js'
+import { loadPolicyEvaluator } from './policy.js'
 import { recordBoundary } from './record-boundary.js'
 
 export type SearchInput = {
@@ -39,7 +41,7 @@ function invalid(message: string): never {
 }
 
 function selectedObjectTypes(
-  schema: Awaited<ReturnType<typeof loadSchema>>,
+  schema: LoadedSchema,
   requested: readonly string[] | undefined,
 ): LoadedObjectType[] {
   if (requested === undefined) {
@@ -77,10 +79,39 @@ export async function searchRecords(
     if (parsed.data.similar_to !== undefined && parsed.data.mode === 'keyword') {
       invalid('similar_to requires semantic or hybrid mode')
     }
-    const schema = await loadSchema(deps.db, ctx.tenant)
+    const [schema, evaluator] = await Promise.all([
+      loadRequestSchema(deps, ctx),
+      loadPolicyEvaluator(deps.db, ctx, [{
+        resourceType: 'record',
+        action: 'view',
+        scopes: [{ scope: 'team', id: ctx.tenant.teamId }],
+      }]),
+    ])
     const sourceObjectTypes = selectedObjectTypes(schema, undefined)
     const objectTypes = selectedObjectTypes(schema, parsed.data.object_types)
-    const scope = { tenant: ctx.tenant, ctx, objectTypes, sourceObjectTypes, limit: parsed.data.limit }
+    let allowedObjectTypeIds: Map<string, boolean> | undefined
+    if (!evaluator.hasRecordScopedRule('record', 'view')) {
+      allowedObjectTypeIds = new Map()
+      for (const objectType of sourceObjectTypes) {
+        const decision = evaluator.evaluate({
+          resourceType: 'record',
+          action: 'view',
+          scopes: [
+            { scope: 'team', id: ctx.tenant.teamId },
+            { scope: 'object_type', id: objectType.id },
+          ],
+        })
+        allowedObjectTypeIds.set(objectType.id, decision.allowed && !decision.requiresApproval)
+      }
+    }
+    const scope = {
+      tenant: ctx.tenant,
+      ctx,
+      objectTypes,
+      sourceObjectTypes,
+      limit: parsed.data.limit,
+      ...(allowedObjectTypeIds === undefined ? {} : { allowedObjectTypeIds }),
+    }
     const hits = parsed.data.similar_to !== undefined
       ? await semanticSearch(deps.db, scope, { similarTo: parsed.data.similar_to }, deps.embedder)
       : parsed.data.mode === 'keyword'

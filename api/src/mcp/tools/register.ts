@@ -1,16 +1,20 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
+import { toJsonSchemaCompat } from '@modelcontextprotocol/sdk/server/zod-json-schema-compat.js'
 import type { RequestHandlerExtra } from '@modelcontextprotocol/sdk/shared/protocol.js'
 import {
   CallToolRequestSchema,
   ErrorCode as McpErrorCode,
+  ListToolsRequestSchema,
   McpError,
   type CallToolResult,
   type ServerNotification,
   type ServerRequest,
+  type Tool,
 } from '@modelcontextprotocol/sdk/types.js'
-import { ErrorCode, ServiceError } from '@deepcrm/schemas'
+import { ErrorCode, ServiceError, type ActorContext } from '@deepcrm/schemas'
 import { z } from 'zod'
 import { z as z4 } from 'zod/v4'
+import type { AppDeps } from '../../deps.js'
 import {
   isToolAccess,
   isToolGroupId,
@@ -21,10 +25,24 @@ import {
 import { readMrtr, type MrtrInput } from './input-required.js'
 import { toolError, type ToolLogger } from './result.js'
 
-type ToolExtra = RequestHandlerExtra<ServerRequest, ServerNotification>
+export type ToolExtra = RequestHandlerExtra<ServerRequest, ServerNotification>
+
+export type ToolInvocationContext = {
+  ctx: ActorContext
+  deps: AppDeps
+}
 
 type ToolRuntime = {
   invoke(params: unknown, extra: ToolExtra): Promise<CallToolResult>
+}
+
+type StaticToolRuntime = {
+  invoke(
+    invocation: ToolInvocationContext,
+    runtime: ToolRuntimeOptions,
+    params: unknown,
+    extra: ToolExtra,
+  ): Promise<CallToolResult>
 }
 
 /**
@@ -61,7 +79,7 @@ export type ToolRuntimeOptions = {
 /** A person reads `Tool.title` ("Using DeepCRM: Create record"); an agent reads the description. */
 export const MAX_TOOL_TITLE_LENGTH = 40
 
-export type ToolDefinition<Shape extends z.ZodRawShape> = {
+type ToolMetaDefinition<Shape extends z.ZodRawShape> = {
   name: string
   /** Short sentence-case action shown to people, e.g. "Create record"; unique, at most 40 characters. */
   title: string
@@ -71,10 +89,22 @@ export type ToolDefinition<Shape extends z.ZodRawShape> = {
   access: ToolAccess
   description: string
   input: Shape
+}
+
+export type ToolDefinition<Shape extends z.ZodRawShape> = ToolMetaDefinition<Shape> & {
   handler: (
     args: z.output<z.ZodObject<Shape>>,
     mrtr: MrtrInput,
     extra: ToolExtra,
+  ) => CallToolResult | Promise<CallToolResult>
+}
+
+export type StaticToolDefinition<Shape extends z.ZodRawShape> = ToolMetaDefinition<Shape> & {
+  handler: (
+    args: z.output<z.ZodObject<Shape>>,
+    mrtr: MrtrInput,
+    extra: ToolExtra,
+    invocation: ToolInvocationContext,
   ) => CallToolResult | Promise<CallToolResult>
 }
 
@@ -90,7 +120,7 @@ function invalidArguments(error: z.ZodError): ServiceError {
 }
 
 function assertDiscoverableTool<Shape extends z.ZodRawShape>(
-  definition: ToolDefinition<Shape>,
+  definition: ToolMetaDefinition<Shape>,
 ): void {
   if (definition.description.length > 300) {
     throw new Error(`Tool '${definition.name}' description exceeds 300 characters`)
@@ -113,6 +143,118 @@ function assertDiscoverableTool<Shape extends z.ZodRawShape>(
       `Tool '${definition.name}' input fields lack descriptions: ${missingDescriptions.join(', ')}`,
     )
   }
+}
+
+function compileToolInputSchema(inputSchema: z.ZodObject<z.ZodRawShape>): Tool['inputSchema'] {
+  const json = toJsonSchemaCompat(inputSchema, {
+    strictUnions: true,
+    pipeStrategy: 'input',
+  })
+  if (json['type'] !== 'object') {
+    throw new Error('Compiled tool input schema must be a JSON Schema object')
+  }
+  return { ...json, type: 'object' }
+}
+
+/**
+ * Process-scoped compiled tool registry: validates tool metadata, builds strict
+ * Zod parsers, and compiles JSON Schemas once instead of on every `/mcp` request.
+ * Request-scoped `(ctx, deps, exposure)` are bound explicitly on each call.
+ */
+export class StaticToolRegistry {
+  private readonly toolsByName = new Map<string, StaticToolRuntime>()
+  private readonly descriptors: Tool[] = []
+  private readonly singleLists = new Map<string, { tools: Tool[] }>()
+  private allList: { tools: Tool[] } | undefined
+
+  define<Shape extends z.ZodRawShape>(definition: StaticToolDefinition<Shape>): void {
+    assertDiscoverableTool(definition)
+    if (this.toolsByName.has(definition.name)) {
+      throw new Error(`Tool '${definition.name}' is already registered`)
+    }
+    const inputSchema = z.object(definition.input).strict()
+    const descriptor: Tool = {
+      name: definition.name,
+      title: definition.title,
+      description: definition.description,
+      inputSchema: compileToolInputSchema(inputSchema),
+      _meta: toolClassMeta(definition.group, definition.access),
+    }
+    const runtime: StaticToolRuntime = {
+      async invoke(invocation, options, params, extra): Promise<CallToolResult> {
+        const startedAt = options.clock()
+        try {
+          const unwrapped = readMrtr(params)
+          const parsed = inputSchema.safeParse(unwrapped.arguments)
+          if (!parsed.success) throw invalidArguments(parsed.error)
+          const result = await definition.handler(parsed.data, {
+            inputResponses: unwrapped.inputResponses,
+            requestState: unwrapped.requestState,
+          }, extra, invocation)
+          options.log({
+            level: 'info',
+            tool: definition.name,
+            requestId: options.requestId,
+            durationMs: options.clock() - startedAt,
+          })
+          return result
+        } catch (error) {
+          return toolError(error, {
+            tool: definition.name,
+            requestId: options.requestId,
+            durationMs: options.clock() - startedAt,
+            log: options.log,
+          })
+        }
+      },
+    }
+    this.toolsByName.set(definition.name, runtime)
+    this.descriptors.push(descriptor)
+    this.singleLists.set(definition.name, { tools: [descriptor] })
+    this.allList = undefined
+  }
+
+  attach(
+    server: McpServer,
+    invocation: ToolInvocationContext,
+    options: ToolRuntimeOptions,
+    exposure: ToolExposure,
+  ): void {
+    server.server.registerCapabilities({ tools: { listChanged: true } })
+    const listed = exposure.kind === 'all'
+      ? (this.allList ??= { tools: this.descriptors })
+      : (this.singleLists.get(exposure.tool) ?? { tools: [] })
+    server.server.setRequestHandler(ListToolsRequestSchema, () => listed)
+    server.server.setRequestHandler(MrtrCallToolRequestSchema, async (request, extra) => {
+      const tool = this.toolsByName.get(request.params.name)
+      if (tool === undefined) throw new McpError(McpErrorCode.InvalidParams, 'Tool not found')
+      if (!exposes(exposure, request.params.name)) {
+        const refused = new ServiceError(
+          ErrorCode.POLICY_DENIED,
+          'This call may run only the tool its caller attested',
+        )
+        return toolError(refused, {
+          tool: request.params.name,
+          requestId: options.requestId,
+          durationMs: 0,
+          log: options.log,
+        })
+      }
+      return tool.invoke(invocation, options, {
+        arguments: request.params.arguments,
+        inputResponses: request.params.inputResponses,
+        requestState: request.params.requestState,
+        _meta: request.params._meta,
+      }, extra)
+    })
+  }
+}
+
+export function defineStaticTool<Shape extends z.ZodRawShape>(
+  registry: StaticToolRegistry,
+  definition: StaticToolDefinition<Shape>,
+): void {
+  registry.define(definition)
 }
 
 export function logToolEntry(entry: Parameters<ToolLogger>[0]): void {

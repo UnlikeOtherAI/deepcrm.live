@@ -36,33 +36,32 @@ export async function writeChangeRows(
   if (team === undefined) throw new ServiceError(ErrorCode.NOT_FOUND, 'Tenant team not found')
   const first = Number(team.feedSeq) - changes.length + 1
   const sequences = changes.map((_, index) => first + index)
-  for (const [index, change] of changes.entries()) {
+  const rows = changes.map((change, index) => {
     const seq = sequences[index]
     if (seq === undefined) throw new ServiceError(ErrorCode.INTERNAL, 'Missing change sequence')
-    await tx.recordChange.create({
-      data: {
-        organizationId: author.tenant.organizationId,
-        teamId: author.tenant.teamId,
-        recordId: change.recordId,
-        kind: change.kind,
-        attributeSlug: change.attributeSlug,
-        relationTypeId: change.relationTypeId,
-        linkId: change.linkId,
-        groupId: change.groupId,
-        oldValue: json(change.oldValue),
-        newValue: json(change.newValue),
-        snapshot: json(change.snapshot),
-        actorType: author.actor.type,
-        actorId: author.actor.id,
-        onBehalfOf: author.onBehalfOf,
-        runId: author.provenance?.runId ?? null,
-        toolCallId: author.provenance?.toolCallId ?? null,
-        requestId: author.requestId,
-        reason: change.reason,
-        resultingVersion: change.resultingVersion,
-        seq: BigInt(seq),
-      },
-    })
-  }
+    return {
+      organizationId: author.tenant.organizationId,
+      teamId: author.tenant.teamId,
+      recordId: change.recordId,
+      kind: change.kind,
+      attributeSlug: change.attributeSlug,
+      relationTypeId: change.relationTypeId,
+      linkId: change.linkId,
+      groupId: change.groupId,
+      oldValue: json(change.oldValue),
+      newValue: json(change.newValue),
+      snapshot: json(change.snapshot),
+      actorType: author.actor.type,
+      actorId: author.actor.id,
+      onBehalfOf: author.onBehalfOf,
+      runId: author.provenance?.runId ?? null,
+      toolCallId: author.provenance?.toolCallId ?? null,
+      requestId: author.requestId,
+      reason: change.reason,
+      resultingVersion: change.resultingVersion,
+      seq: BigInt(seq),
+    }
+  })
+  await tx.recordChange.createMany({ data: rows })
   return sequences
 }

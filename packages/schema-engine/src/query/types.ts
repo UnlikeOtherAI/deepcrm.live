@@ -2,6 +2,7 @@ import type { TenantRef } from '@deepcrm/db'
 import type { ActorContext, Filter, Sort } from '@deepcrm/schemas'
 
 import type { JsonValue } from '../records/json.js'
+import type { QueryPolicyHints } from '../records/visibility.js'
 import type { LoadedObjectType, LoadedSchema } from '../schema/load.js'
 
 export type QueryFilter = Filter
@@ -26,6 +27,7 @@ export type QueryInput = {
   after?: QueryCursorState
   limit?: number
   includeTotal?: boolean
+  policyHints?: QueryPolicyHints
 }
 
 export type QueryRequest = {

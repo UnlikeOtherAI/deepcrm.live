@@ -1,13 +1,9 @@
-import { createHash } from 'node:crypto'
-import {
-  canonicalJson, tenantWhere, type Db, type PolicyAction, type Prisma,
-} from '@deepcrm/db'
+import type { Db, PolicyAction, Prisma } from '@deepcrm/db'
 import type { QueueEnqueueTx } from '@deepcrm/queue'
 import {
   assertRecord as engineAssertRecord,
   createRecord as engineCreateRecord,
   deleteRecord as engineDeleteRecord,
-  loadSchema,
   restoreRecord as engineRestoreRecord,
   updateRecord as engineUpdateRecord,
   type AssertResolvedAction,
@@ -15,14 +11,16 @@ import {
   type CreateRecordInput,
   type InlineLinkAuthorizer,
   type LoadedSchema,
+  type QueryPolicyHints,
   type RecordTx,
   type RecordWriteResult,
   type UpdateRecordInput,
 } from '@deepcrm/schema-engine'
-import { requireOnBehalfOf, onBehalfOfUserId, Candidate, ErrorCode, RecordOut as RecordOutSchema, ServiceError, type ActorContext } from '@deepcrm/schemas'
+import { onBehalfOfUserId, ErrorCode, ServiceError, type ActorContext } from '@deepcrm/schemas'
 import type { AppDeps } from '../deps.js'
 import type { ApprovalConsumption } from './approvals.js'
-import { type PolicyEvaluator, type PolicyRequest, type PolicyScopeRef } from './policy.js'
+import { loadRequestSchema } from './context.js'
+import { loadPolicyEvaluator, type PolicyEvaluator, type PolicyRequest, type PolicyScopeRef } from './policy.js'
 import {
   asInlineLinkPolicyError,
   createInlineLinkAuthorizer,
@@ -46,9 +44,16 @@ import { recordContactPointWrite } from './contact-point-sync.js'
 import { recordBoundary } from './record-boundary.js'
 import { enqueueRecordMutationEffects } from './record-mutation-effects.js'
 import { validateActorReferences } from './principals.js'
-import { loadDuplicateEvaluator, presentDuplicates, type PresentedDuplicates } from './record-results.js'
+import { presentDuplicates, type PresentedDuplicates } from './record-results.js'
 import { requireVisibleRecord } from './record-visibility.js'
+import {
+  argumentHash,
+  reserveIdempotency,
+  storeIdempotencyReplay,
+  type RecordServiceResult,
+} from './record-idempotency.js'
 import { presentWriteRecord } from './record-write-presenter.js'
+export type { RecordServiceResult } from './record-idempotency.js'
 import { standardRecordWrite, type RecordWriteIntegration } from './record-write-integration.js'
 type RecordServiceTx = RecordTx & QueueEnqueueTx & Pick<Db, 'webhook' | 'policyRule' | 'list' | 'recordContactPoint'>
 type CommonWriteInput = { idempotencyKey?: string; reason?: string }
@@ -64,36 +69,10 @@ type EngineServiceResult = { record: {
   }
   created: boolean; changed: boolean; duplicates?: PresentedDuplicates
 }
-export type RecordServiceResult = { record: ReturnType<typeof RecordOutSchema.parse>
-  created: boolean; changed: boolean; duplicates?: PresentedDuplicates
-}
 type WriteDescriptor = {
   tool: string; action: PolicyAction; scopes: PolicyScopeRef[]
   args: Record<string, unknown>; idempotencyKey: string | undefined
   reason: string | undefined; resourceId: string | null
-}
-type Reservation =
-  | { kind: 'none' }
-  | { kind: 'replay'; result: RecordServiceResult }
-  | { kind: 'reserved'; id: string }
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-function replayResult(value: unknown): RecordServiceResult {
-  if (!isObject(value)) throw new ServiceError(ErrorCode.INTERNAL, 'Stored replay result is invalid')
-  const record = value['record']
-  if (
-    !isObject(record) ||
-    typeof value['created'] !== 'boolean' ||
-    typeof value['changed'] !== 'boolean'
-  ) throw new ServiceError(ErrorCode.INTERNAL, 'Stored replay result is invalid')
-  const duplicates = value['duplicates'] === undefined ? undefined : Candidate.array().parse(value['duplicates'])
-  const recordOut = RecordOutSchema.parse(record)
-  return {
-    record: recordOut,
-    created: value['created'], changed: value['changed'],
-    ...(duplicates === undefined ? {} : { duplicates }),
-  }
 }
 function serviceResult(result: RecordWriteResult, duplicates: PresentedDuplicates): EngineServiceResult {
   return {
@@ -106,71 +85,6 @@ function serviceResult(result: RecordWriteResult, duplicates: PresentedDuplicate
     ...(duplicates.length === 0 ? {} : { duplicates }),
   }
 }
-function argumentHash(args: Record<string, unknown>): string {
-  try {
-    return createHash('sha256').update(canonicalJson(args), 'utf8').digest('hex')
-  } catch {
-    throw new ServiceError(ErrorCode.VALIDATION_FAILED, 'Record arguments are invalid', {
-      issues: [{ path: '', message: 'Arguments must be valid JSON' }],
-    })
-  }
-}
-function idempotencyLock(ctx: ActorContext, tool: string, key: string): string {
-  return [ctx.tenant.teamId, requireOnBehalfOf(ctx).uoaUserId, tool, key].join(':')
-}
-async function reserve(
-  tx: RecordServiceTx, ctx: ActorContext, descriptor: WriteDescriptor, hash: string,
-): Promise<Reservation> {
-  const key = descriptor.idempotencyKey
-  if (key === undefined) return { kind: 'none' }
-  const locks = await tx.$queryRaw<Array<{ locked: boolean }>>`
-    SELECT pg_try_advisory_xact_lock(6::integer, hashtext(${idempotencyLock(ctx, descriptor.tool, key)})) AS locked
-  `
-  if (locks[0]?.locked !== true) {
-    throw new ServiceError(ErrorCode.IDEMPOTENCY_IN_PROGRESS, 'Idempotent operation is in progress')
-  }
-  const existing = await tx.idempotencyReplay.findFirst({
-    where: {
-      ...tenantWhere(ctx.tenant),
-      principalUserId: requireOnBehalfOf(ctx).uoaUserId,
-      tool: descriptor.tool,
-      key,
-    },
-  })
-  if (existing !== null) {
-    if (existing.argumentsHash !== hash) {
-      throw new ServiceError(ErrorCode.IDEMPOTENCY_MISMATCH, 'Idempotency key arguments do not match')
-    }
-    if (existing.result === null) {
-      throw new ServiceError(ErrorCode.IDEMPOTENCY_IN_PROGRESS, 'Idempotent operation is in progress')
-    }
-    return { kind: 'replay', result: replayResult(existing.result) }
-  }
-  const created = await tx.idempotencyReplay.create({
-    data: {
-      ...tenantWhere(ctx.tenant),
-      principalUserId: requireOnBehalfOf(ctx).uoaUserId,
-      tool: descriptor.tool,
-      key,
-      argumentsHash: hash,
-    },
-    select: { id: true },
-  })
-  return { kind: 'reserved', id: created.id }
-}
-async function storeReplay(
-  tx: RecordServiceTx, ctx: ActorContext, reservation: Reservation, result: RecordServiceResult,
-): Promise<void> {
-  if (reservation.kind !== 'reserved') return
-  const updated = await tx.idempotencyReplay.updateMany({
-    where: {
-      ...tenantWhere(ctx.tenant),
-      id: reservation.id,
-    },
-    data: { result },
-  })
-  if (updated.count !== 1) throw new ServiceError(ErrorCode.INTERNAL, 'Idempotency result was not stored')
-}
 async function runWrite(
   deps: AppDeps, ctx: ActorContext, descriptor: WriteDescriptor,
   authorization: readonly PolicyRequest[] | null,
@@ -179,14 +93,15 @@ async function runWrite(
   operation: (tx: RecordServiceTx) => Promise<RecordWriteResult>,
   replayAuthorizer?: (tx: RecordServiceTx, result: RecordServiceResult) => Promise<void>,
   approval?: ApprovalConsumption,
+  writeEvaluator?: PolicyEvaluator,
 ): Promise<RecordServiceResult> {
-  if (authorization !== null) await authorizeRecordWrite(deps, ctx, descriptor, authorization)
+  if (authorization !== null) await authorizeRecordWrite(deps, ctx, descriptor, authorization, writeEvaluator)
   const hash = argumentHash(descriptor.args)
   try {
     return await deps.db.$transaction(async (tx) => {
       const serviceTx: RecordServiceTx = tx
       await approval?.consume(serviceTx)
-      const reservation = await reserve(serviceTx, ctx, descriptor, hash)
+      const reservation = await reserveIdempotency(serviceTx, ctx, descriptor, hash)
       if (reservation.kind === 'replay') {
         if (replayAuthorizer !== undefined) await replayAuthorizer(serviceTx, reservation.result)
         return reservation.result
@@ -197,14 +112,17 @@ async function runWrite(
         ? [] : await presentDuplicates(serviceTx, ctx, duplicateEvaluator, schema, engineResult.duplicates)
       const initial = serviceResult(engineResult, duplicates)
       const result: RecordServiceResult = {
-        record: await presentWriteRecord(serviceTx, ctx, schema, initial.record.id),
+        record: await presentWriteRecord(
+          serviceTx, ctx, schema, initial.record.id, engineResult.record,
+          writeEvaluator ?? duplicateEvaluator ?? undefined,
+        ),
         created: initial.created, changed: initial.changed,
         ...(initial.duplicates === undefined ? {} : { duplicates: initial.duplicates }),
       }
       if (engineResult.changed) await enqueueRecordMutationEffects(
         serviceTx, ctx, engineResult.sequences, engineResult.touchedRecordIds,
       )
-      await storeReplay(serviceTx, ctx, reservation, result)
+      await storeIdempotencyReplay(serviceTx, ctx, reservation, result)
       if (!engineResult.changed) return result
       await deps.writeAudit(serviceTx, {
         organizationId: ctx.tenant.organizationId,
@@ -236,12 +154,35 @@ async function inlineAuthorizer(
   return createInlineLinkAuthorizer(tx, ctx, schema)
 }
 
+function duplicatePolicyHints(
+  ctx: ActorContext,
+  evaluator: PolicyEvaluator,
+  objectTypeId: string | undefined,
+): QueryPolicyHints | undefined {
+  if (objectTypeId === undefined || evaluator.hasRecordScopedRule('record', 'view')) return undefined
+  const decision = evaluator.evaluate({
+    resourceType: 'record',
+    action: 'view',
+    scopes: [{ scope: 'team', id: ctx.tenant.teamId }, { scope: 'object_type', id: objectTypeId }],
+  })
+  return { recordViewAllowed: decision.allowed && !decision.requiresApproval }
+}
+
 async function createRecordOperation(
   deps: AppDeps, ctx: ActorContext, input: CreateRecordServiceInput,
   integration: RecordWriteIntegration,
 ): Promise<RecordServiceResult> {
   return recordBoundary(deps.db, deps.ids, ctx, async () => {
-    const schema = await loadSchema(deps.db, ctx.tenant)
+    const teamScopes = [{ scope: 'team' as const, id: ctx.tenant.teamId }]
+    const [schema, evaluator] = await Promise.all([
+      loadRequestSchema(deps, ctx),
+      loadPolicyEvaluator(deps.db, ctx, [
+        { resourceType: 'record', action: 'create', scopes: teamScopes },
+        { resourceType: 'attribute', action: 'edit', scopes: teamScopes },
+        { resourceType: 'record', action: 'view', scopes: teamScopes },
+        { resourceType: 'attribute', action: 'view', scopes: teamScopes },
+      ]),
+    ])
     const { reason, idempotencyKey, ...engineInput } = input
     const descriptor: WriteDescriptor = {
       tool: integration.tool, action: 'create',
@@ -250,6 +191,7 @@ async function createRecordOperation(
       idempotencyKey, reason, resourceId: null,
     }
     const objectTypeId = schema.objectTypesBySlug.get(input.objectType)?.id
+    const policyHints = duplicatePolicyHints(ctx, evaluator, objectTypeId)
     const authorization = [
       recordPolicy(descriptor.action, descriptor.scopes),
       ...attributePolicies(schema, objectTypeId, input.data, descriptor.scopes),
@@ -264,15 +206,18 @@ async function createRecordOperation(
       throw error
     }
     return runWrite(
-      deps, ctx, descriptor, authorization, await loadDuplicateEvaluator(deps.db, ctx), schema,
+      deps, ctx, descriptor, authorization, evaluator, schema,
       async (tx) => {
         const inlineLinkAuthorizer = await inlineAuthorizer(tx, ctx, schema)
         const result = await engineCreateRecord(
-          tx, ctx, schema, { ...engineInput, reason, inlineLinkAuthorizer }, deps.linkWriter,
+          tx, ctx, schema, { ...engineInput, reason, inlineLinkAuthorizer, policyHints }, deps.linkWriter,
         )
         await integration.afterWrite(tx)
         return result
       },
+      undefined,
+      undefined,
+      evaluator,
     )
   })
 }
@@ -295,8 +240,16 @@ async function updateRecordOperation(
   integration: RecordWriteIntegration,
 ): Promise<RecordServiceResult> {
   return recordBoundary(deps.db, deps.ids, ctx, async () => {
-    const [schema, record] = await Promise.all([
-      loadSchema(deps.db, ctx.tenant), requireVisibleRecord(deps.db, ctx, input.recordId),
+    const teamScopes = [{ scope: 'team' as const, id: ctx.tenant.teamId }]
+    const [schema, record, evaluator] = await Promise.all([
+      loadRequestSchema(deps, ctx),
+      requireVisibleRecord(deps.db, ctx, input.recordId),
+      loadPolicyEvaluator(deps.db, ctx, [
+        { resourceType: 'record', action: 'edit', scopes: teamScopes },
+        { resourceType: 'attribute', action: 'edit', scopes: teamScopes },
+        { resourceType: 'record', action: 'view', scopes: teamScopes },
+        { resourceType: 'attribute', action: 'view', scopes: teamScopes },
+      ]),
     ])
     const scopes = recordScopes(ctx, record)
     const { reason, idempotencyKey, ...engineInput } = input
@@ -336,7 +289,7 @@ async function updateRecordOperation(
         tx, ctx, schema, { ...engineInput, reason, inlineLinkAuthorizer }, deps.linkWriter)
       await integration.afterWrite(tx)
       return result
-    })
+    }, undefined, undefined, evaluator)
   })
 }
 export function updateRecord(
@@ -354,7 +307,17 @@ async function assertRecordOperation(
   integration: RecordWriteIntegration,
 ): Promise<RecordServiceResult> {
   return recordBoundary(deps.db, deps.ids, ctx, async () => {
-    const schema = await loadSchema(deps.db, ctx.tenant)
+    const teamScopes = [{ scope: 'team' as const, id: ctx.tenant.teamId }]
+    const [schema, evaluator] = await Promise.all([
+      loadRequestSchema(deps, ctx),
+      loadPolicyEvaluator(deps.db, ctx, [
+        { resourceType: 'record', action: 'create', scopes: teamScopes },
+        { resourceType: 'record', action: 'edit', scopes: teamScopes },
+        { resourceType: 'attribute', action: 'edit', scopes: teamScopes },
+        { resourceType: 'record', action: 'view', scopes: teamScopes },
+        { resourceType: 'attribute', action: 'view', scopes: teamScopes },
+      ]),
+    ])
     const { reason, idempotencyKey, ...engineInput } = input
     const scopes = objectScopes(ctx, schema, input.objectType)
     const args: Record<string, unknown> = {
@@ -381,9 +344,8 @@ async function assertRecordOperation(
       await authorizeRecordWrite(deps, ctx, resolved, [
         recordPolicy(resolution.action, resolvedScopes),
         ...attributePolicies(schema, resolution.objectTypeId, input.data, resolvedScopes),
-      ])
+      ], evaluator)
     }
-    const evaluator = await loadDuplicateEvaluator(deps.db, ctx)
     await validateActorReferences(deps.db, ctx, schema, input)
     try {
       await preflightInlineLinks(deps.db, ctx, schema, input.links)
@@ -393,6 +355,7 @@ async function assertRecordOperation(
       )) await writeRecordDeniedAudit(deps, ctx, descriptor)
       throw error
     }
+    const policyHints = duplicatePolicyHints(ctx, evaluator, schema.objectTypesBySlug.get(input.objectType)?.id)
     return runWrite(
       deps,
       ctx,
@@ -403,7 +366,8 @@ async function assertRecordOperation(
       async (tx) => {
         const inlineLinkAuthorizer = await inlineAuthorizer(tx, ctx, schema)
         const result = await engineAssertRecord(
-          tx, ctx, schema, { ...engineInput, reason, inlineLinkAuthorizer }, deps.linkWriter, onResolved,
+          tx, ctx, schema, { ...engineInput, reason, inlineLinkAuthorizer, policyHints },
+          deps.linkWriter, onResolved,
         )
         await integration.afterWrite(tx)
         return result
@@ -417,6 +381,8 @@ async function assertRecordOperation(
           asInlineLinkPolicyError(error)
         }
       },
+      undefined,
+      evaluator,
     )
   })
 }
@@ -439,12 +405,19 @@ async function changeDeletedState(
   restore: boolean, approval?: ApprovalConsumption,
 ): Promise<RecordServiceResult> {
   return recordBoundary(deps.db, deps.ids, ctx, async () => {
-    const [schema, record] = await Promise.all([
-      loadSchema(deps.db, ctx.tenant), requireVisibleRecord(deps.db, ctx, input.recordId),
+    const action: PolicyAction = restore ? 'restore' : 'delete'
+    const teamScopes = [{ scope: 'team' as const, id: ctx.tenant.teamId }]
+    const [schema, record, evaluator] = await Promise.all([
+      loadRequestSchema(deps, ctx),
+      requireVisibleRecord(deps.db, ctx, input.recordId),
+      loadPolicyEvaluator(deps.db, ctx, [
+        { resourceType: 'record', action, scopes: teamScopes },
+        { resourceType: 'record', action: 'view', scopes: teamScopes },
+        { resourceType: 'attribute', action: 'view', scopes: teamScopes },
+      ]),
     ])
     const scopes = recordScopes(ctx, record)
     const tool = restore ? 'crm_record_restore' : 'crm_record_delete'
-    const action: PolicyAction = restore ? 'restore' : 'delete'
     const descriptor: WriteDescriptor = {
       tool, action, scopes,
       args: {
@@ -467,6 +440,7 @@ async function changeDeletedState(
       ),
       undefined,
       approval,
+      evaluator,
     )
   })
 }

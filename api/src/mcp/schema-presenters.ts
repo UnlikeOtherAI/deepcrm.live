@@ -219,18 +219,12 @@ export function presentObjectType(schema: LoadedSchema, objectType: LoadedObject
   })
 }
 
-export function presentSchema(
-  schema: LoadedSchema,
-  lists: readonly {
-    slug: string
-    name: string
-    kind: 'static' | 'dynamic'
-    object_type: string | null
-    refresh_state: 'ready' | 'refreshing' | 'failed'
-    evaluation_version: number
-  }[],
-  views: readonly { slug: string; name: string; object_type: string }[],
-) {
+type CachedSchemaBase = Omit<ReturnType<typeof SchemaSnapshot.parse>, 'lists' | 'views'>
+const schemaBaseCache = new WeakMap<LoadedSchema, CachedSchemaBase>()
+
+function presentSchemaBase(schema: LoadedSchema): CachedSchemaBase {
+  const cached = schemaBaseCache.get(schema)
+  if (cached !== undefined) return cached
   const matchingRules = Object.fromEntries(schema.objectTypes.map((objectType) => [
     objectType.slug,
     schema.matchingRulesByObjectTypeId.get(objectType.id)?.map((rule) => ({
@@ -240,7 +234,7 @@ export function presentSchema(
       action: rule.action,
     })) ?? [],
   ]))
-  return SchemaSnapshot.parse({
+  const parsed = SchemaSnapshot.parse({
     schema_version: schema.schemaVersion,
     object_types: schema.objectTypes.map((objectType) => ({
       id: objectType.id,
@@ -254,6 +248,37 @@ export function presentSchema(
     })),
     relation_types: schema.relationTypes.map((relationType) => relation(schema, relationType)),
     matching_rules: matchingRules,
+    lists: [],
+    views: [],
+  })
+  const base: CachedSchemaBase = {
+    schema_version: parsed.schema_version,
+    object_types: parsed.object_types,
+    relation_types: parsed.relation_types,
+    matching_rules: parsed.matching_rules,
+  }
+  schemaBaseCache.set(schema, base)
+  return base
+}
+
+export function presentSchema(
+  schema: LoadedSchema,
+  lists: readonly {
+    slug: string
+    name: string
+    kind: 'static' | 'dynamic'
+    object_type: string | null
+    refresh_state: 'ready' | 'refreshing' | 'failed'
+    evaluation_version: number
+  }[],
+  views: readonly { slug: string; name: string; object_type: string }[],
+) {
+  const base = presentSchemaBase(schema)
+  if (lists.length === 0 && views.length === 0) {
+    return { ...base, lists: [], views: [] }
+  }
+  return SchemaSnapshot.parse({
+    ...base,
     lists,
     views,
   })

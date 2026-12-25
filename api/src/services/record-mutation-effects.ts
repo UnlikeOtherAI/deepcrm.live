@@ -2,7 +2,11 @@ import type { Db, Prisma } from '@deepcrm/db'
 import { enqueue, type QueueEnqueueTx } from '@deepcrm/queue'
 import { ErrorCode, requireOnBehalfOf, ServiceError, type ActorContext } from '@deepcrm/schemas'
 
-type MutationEffectsTx = QueueEnqueueTx & Pick<Db, 'webhook' | 'list'>
+type RawQueryFn = <T = unknown>(
+  query: TemplateStringsArray,
+  ...values: unknown[]
+) => Promise<T>
+type MutationEffectsTx = QueueEnqueueTx & Pick<Db, 'webhook' | 'list'> & { $queryRaw?: RawQueryFn }
 
 export async function enqueueDerivedRefresh(
   tx: QueueEnqueueTx,
@@ -61,21 +65,50 @@ export async function enqueueDynamicListRefresh(
   })
 }
 
-async function enqueueDynamicListRefreshes(
+type DynamicListRow = { id: string; evaluationVersion: number }
+
+async function loadMutationTargets(
   tx: MutationEffectsTx,
   ctx: ActorContext,
-  idempotencySeed: string,
-): Promise<void> {
-  const lists = await tx.list.findMany({
-    where: { organizationId: ctx.tenant.organizationId, teamId: ctx.tenant.teamId, kind: 'dynamic' },
-    select: { id: true, evaluationVersion: true },
-    orderBy: { id: 'asc' },
-  })
-  for (const list of lists) {
-    await enqueueDynamicListRefresh(
-      tx, ctx, list.id, list.evaluationVersion, `list:${ctx.tenant.teamId}:${list.id}:${list.evaluationVersion}:${idempotencySeed}`,
-    )
+  includeDynamicLists: boolean,
+): Promise<{ dynamicLists: DynamicListRow[]; hasActiveWebhooks: boolean }> {
+  if (tx.$queryRaw !== undefined) {
+    const rows = await tx.$queryRaw<Array<{ hasWebhooks: boolean; lists: DynamicListRow[] }>>`
+      SELECT
+        EXISTS (
+          SELECT 1 FROM webhooks
+          WHERE organization_id = ${ctx.tenant.organizationId}::uuid
+            AND team_id = ${ctx.tenant.teamId}::uuid
+            AND active = true
+        ) AS "hasWebhooks",
+        CASE WHEN ${includeDynamicLists} THEN COALESCE((
+          SELECT jsonb_agg(
+            jsonb_build_object('id', id::text, 'evaluationVersion', evaluation_version)
+            ORDER BY id ASC
+          )
+          FROM lists
+          WHERE organization_id = ${ctx.tenant.organizationId}::uuid
+            AND team_id = ${ctx.tenant.teamId}::uuid
+            AND kind = 'dynamic'
+        ), '[]'::jsonb) ELSE '[]'::jsonb END AS lists
+    `
+    const row = rows[0]
+    return {
+      dynamicLists: row?.lists ?? [],
+      hasActiveWebhooks: row?.hasWebhooks ?? false,
+    }
   }
+  const dynamicLists = includeDynamicLists
+    ? await tx.list.findMany({
+      where: { organizationId: ctx.tenant.organizationId, teamId: ctx.tenant.teamId, kind: 'dynamic' },
+      select: { id: true, evaluationVersion: true },
+      orderBy: { id: 'asc' },
+    })
+    : []
+  const activeWebhooks = await tx.webhook.count({
+    where: { organizationId: ctx.tenant.organizationId, teamId: ctx.tenant.teamId, active: true },
+  })
+  return { dynamicLists, hasActiveWebhooks: activeWebhooks > 0 }
 }
 
 export async function enqueueRecordMutationEffects(
@@ -88,36 +121,75 @@ export async function enqueueRecordMutationEffects(
   if (lastSeq === undefined || touchedRecordIds.length === 0) {
     throw new ServiceError(ErrorCode.INTERNAL, 'Changed record result is incomplete')
   }
+  const hasPerson = ctx.onBehalfOf !== null
+  const { dynamicLists, hasActiveWebhooks } = await loadMutationTargets(tx, ctx, hasPerson)
+  const visibleNow = new Date(0)
+  const jobs: Prisma.QueueJobCreateManyInput[] = []
   for (const recordId of touchedRecordIds) {
-    await enqueue(tx, {
+    jobs.push({
       organizationId: ctx.tenant.organizationId,
       teamId: ctx.tenant.teamId,
       type: 'record.reindex',
       payload: { organizationId: ctx.tenant.organizationId, teamId: ctx.tenant.teamId, recordId },
       idempotencyKey: `reindex:${recordId}:${lastSeq}`,
+      visibleAt: visibleNow,
       priority: 100,
     })
   }
   // Derived values and dynamic list membership are evaluated as the person a
   // write was made for. A subject-attested write is made for nobody, so they
   // refresh on the next write made for a person; search and the feed refresh now.
-  if (ctx.onBehalfOf !== null) {
-    await enqueueDerivedRefresh(tx, ctx, touchedRecordIds, `derived:${ctx.tenant.teamId}:${lastSeq}`)
-    await enqueueDynamicListRefreshes(tx, ctx, String(lastSeq))
+  if (hasPerson) {
+    const sourceRecordIds = [...new Set(touchedRecordIds)].sort()
+    const actorPayload = actorContextPayload(ctx)
+    if (sourceRecordIds.length > 0) {
+      jobs.push({
+        organizationId: ctx.tenant.organizationId,
+        teamId: ctx.tenant.teamId,
+        type: 'derived.refresh',
+        payload: {
+          organizationId: ctx.tenant.organizationId,
+          teamId: ctx.tenant.teamId,
+          sourceRecordIds,
+          actorContext: actorPayload,
+        },
+        idempotencyKey: `derived:${ctx.tenant.teamId}:${lastSeq}`,
+        visibleAt: visibleNow,
+        priority: 90,
+      })
+    }
+    for (const list of dynamicLists) {
+      jobs.push({
+        organizationId: ctx.tenant.organizationId,
+        teamId: ctx.tenant.teamId,
+        type: 'list.refresh',
+        payload: {
+          organizationId: ctx.tenant.organizationId,
+          teamId: ctx.tenant.teamId,
+          listId: list.id,
+          evaluationVersion: list.evaluationVersion,
+          actorContext: actorPayload,
+        },
+        idempotencyKey: `list:${ctx.tenant.teamId}:${list.id}:${list.evaluationVersion}:${lastSeq}`,
+        visibleAt: visibleNow,
+        priority: 80,
+      })
+    }
   }
-  const activeWebhooks = await tx.webhook.count({
-    where: { organizationId: ctx.tenant.organizationId, teamId: ctx.tenant.teamId, active: true },
-  })
-  if (activeWebhooks === 0) return
-  const bucket = Math.floor(ctx.now.getTime() / 30_000)
-  await enqueue(tx, {
-    organizationId: ctx.tenant.organizationId,
-    teamId: ctx.tenant.teamId,
-    type: 'change.deliver',
-    payload: { organizationId: ctx.tenant.organizationId, teamId: ctx.tenant.teamId },
-    idempotencyKey: `deliver:${ctx.tenant.teamId}:${bucket}`,
-    visibleAt: new Date(ctx.now.getTime() + 30_000),
-    priority: 100,
-    maxAttempts: 6,
-  })
+  if (hasActiveWebhooks) {
+    const bucket = Math.floor(ctx.now.getTime() / 30_000)
+    jobs.push({
+      organizationId: ctx.tenant.organizationId,
+      teamId: ctx.tenant.teamId,
+      type: 'change.deliver',
+      payload: { organizationId: ctx.tenant.organizationId, teamId: ctx.tenant.teamId },
+      idempotencyKey: `deliver:${ctx.tenant.teamId}:${bucket}`,
+      visibleAt: new Date(ctx.now.getTime() + 30_000),
+      priority: 100,
+      maxAttempts: 6,
+    })
+  }
+  if (jobs.length > 0) {
+    await tx.queueJob.createMany({ data: jobs, skipDuplicates: true })
+  }
 }

@@ -6,9 +6,11 @@ import {
 } from '@deepcrm/schemas'
 import type { AppDeps } from '../deps.js'
 import { seedDefaultPolicies } from './policy.js'
+import { TokenVersionRegressionError } from './principals.js'
 
 const CACHE_TTL_MS = 60_000
 const CACHE_LIMIT = 1_000
+const LAST_SEEN_REFRESH_WINDOW_MS = 15_000
 const PROVISIONING_ACTOR_ID = 'provisioning'
 const TENANT_REPARENT_JOB = 'tenant.reparent'
 
@@ -114,6 +116,192 @@ export async function resolveTenant(
   tenantCache.delete(key)
   if (principal.kind === 'subject') return resolveExistingTenant(deps, principal)
   return provisionTenant(deps, principal, requestId, key)
+}
+
+/**
+ * Hot-path tenant resolution for a cached delegated principal: verifies the
+ * team still exists, reads live schema/policy versions, updates liveness, and
+ * resumes active webhook delivery in a single SQL statement. Returns null on
+ * cache miss so the caller can run the first-contact / provisioning path.
+ */
+export async function resolveCachedDelegatedAndRecordSeen(
+  deps: AppDeps,
+  principal: DelegatedPrincipal,
+  now: Date,
+): Promise<TenantResolution | null> {
+  const key = cacheKey(principal)
+  const cached = tenantCache.get(key)
+  if (cached === undefined || cached.expiresAt <= Date.now()) return null
+  enforceOrgAllowlist(deps, principal)
+  tenantCache.delete(key)
+  tenantCache.set(key, cached)
+  const bucket = Math.floor(now.getTime() / 30_000)
+  const idempotencyKey = `deliver-resume:${cached.teamId}:${principal.uoaUserId}:${bucket}`
+  const visibleAt = new Date(0)
+  const recentThreshold = new Date(now.getTime() - LAST_SEEN_REFRESH_WINDOW_MS)
+  if (principal.tokenVersion !== null) {
+    const rows = await deps.db.$queryRaw<Array<{
+      tvOk: boolean
+      teamId: string | null
+      organizationId: string | null
+      schemaVersion: number | null
+      policyVersion: number | null
+    }>>`
+      WITH existing_tv AS (
+        SELECT token_version
+        FROM principal_token_versions
+        WHERE uoa_user_id = ${principal.uoaUserId}
+      ),
+      tv_upsert AS (
+        INSERT INTO principal_token_versions (uoa_user_id, token_version)
+        SELECT ${principal.uoaUserId}, ${principal.tokenVersion}
+        WHERE NOT EXISTS (
+          SELECT 1 FROM existing_tv WHERE token_version >= ${principal.tokenVersion}
+        )
+        ON CONFLICT (uoa_user_id) DO UPDATE
+          SET token_version = EXCLUDED.token_version, updated_at = now()
+          WHERE principal_token_versions.token_version <= EXCLUDED.token_version
+        RETURNING token_version
+      ),
+      tv_ok AS (
+        SELECT (
+          EXISTS (SELECT 1 FROM existing_tv WHERE token_version = ${principal.tokenVersion})
+          OR EXISTS (SELECT 1 FROM tv_upsert)
+        ) AS ok
+      ),
+      team_row AS (
+        SELECT t.id, t.organization_id, t.schema_version, t.policy_version
+        FROM teams t, tv_ok
+        WHERE tv_ok.ok AND t.id = ${cached.teamId}::uuid AND t.organization_id = ${cached.organizationId}::uuid
+      ),
+      seen AS (
+        INSERT INTO principal_last_seen (team_id, uoa_user_id, last_seen_at)
+        SELECT t.id, ${principal.uoaUserId}, ${now}
+        FROM team_row t
+        WHERE NOT EXISTS (
+          SELECT 1 FROM principal_last_seen s
+          WHERE s.team_id = t.id
+            AND s.uoa_user_id = ${principal.uoaUserId}
+            AND s.last_seen_at >= ${recentThreshold}
+        )
+        ON CONFLICT (team_id, uoa_user_id) DO UPDATE
+          SET last_seen_at = EXCLUDED.last_seen_at
+          WHERE principal_last_seen.last_seen_at < EXCLUDED.last_seen_at
+        RETURNING team_id
+      ),
+      enqueued AS (
+        INSERT INTO queue_jobs (
+          id, organization_id, team_id, type, priority, payload,
+          idempotency_key, max_attempts, visible_at, created_at, updated_at
+        )
+        SELECT
+          gen_random_uuid(),
+          t.organization_id,
+          t.id,
+          'change.deliver',
+          100,
+          jsonb_build_object('organizationId', t.organization_id::text, 'teamId', t.id::text),
+          ${idempotencyKey},
+          6,
+          ${visibleAt},
+          CURRENT_TIMESTAMP,
+          CURRENT_TIMESTAMP
+        FROM team_row t
+        WHERE EXISTS (
+          SELECT 1 FROM webhooks w
+          WHERE w.organization_id = t.organization_id
+            AND w.team_id = t.id
+            AND w.active = true
+            AND w.subscribing_uoa_user_id = ${principal.uoaUserId}
+        )
+        ON CONFLICT (idempotency_key) DO NOTHING
+        RETURNING id
+      )
+      SELECT
+        tv_ok.ok AS "tvOk",
+        t.id AS "teamId",
+        t.organization_id AS "organizationId",
+        t.schema_version AS "schemaVersion",
+        t.policy_version AS "policyVersion"
+      FROM tv_ok
+      LEFT JOIN team_row t ON true
+    `
+    const row = rows[0]
+    if (row === undefined || !row.tvOk) throw new TokenVersionRegressionError()
+    if (
+      row.teamId !== null && row.organizationId !== null
+      && row.schemaVersion !== null && row.policyVersion !== null
+    ) {
+      return {
+        teamId: row.teamId,
+        organizationId: row.organizationId,
+        schemaVersion: row.schemaVersion,
+        policyVersion: row.policyVersion,
+      }
+    }
+    tenantCache.delete(key)
+    return null
+  }
+  const rows = await deps.db.$queryRaw<Array<TenantResolution>>`
+    WITH team_row AS (
+      SELECT id, organization_id, schema_version, policy_version
+      FROM teams
+      WHERE id = ${cached.teamId}::uuid AND organization_id = ${cached.organizationId}::uuid
+    ),
+    seen AS (
+      INSERT INTO principal_last_seen (team_id, uoa_user_id, last_seen_at)
+      SELECT t.id, ${principal.uoaUserId}, ${now}
+      FROM team_row t
+      WHERE NOT EXISTS (
+        SELECT 1 FROM principal_last_seen s
+        WHERE s.team_id = t.id
+          AND s.uoa_user_id = ${principal.uoaUserId}
+          AND s.last_seen_at >= ${recentThreshold}
+      )
+      ON CONFLICT (team_id, uoa_user_id) DO UPDATE
+        SET last_seen_at = EXCLUDED.last_seen_at
+        WHERE principal_last_seen.last_seen_at < EXCLUDED.last_seen_at
+      RETURNING team_id
+    ),
+    enqueued AS (
+      INSERT INTO queue_jobs (
+        id, organization_id, team_id, type, priority, payload,
+        idempotency_key, max_attempts, visible_at, created_at, updated_at
+      )
+      SELECT
+        gen_random_uuid(),
+        t.organization_id,
+        t.id,
+        'change.deliver',
+        100,
+        jsonb_build_object('organizationId', t.organization_id::text, 'teamId', t.id::text),
+        ${idempotencyKey},
+        6,
+        ${visibleAt},
+        CURRENT_TIMESTAMP,
+        CURRENT_TIMESTAMP
+      FROM team_row t
+      WHERE EXISTS (
+        SELECT 1 FROM webhooks w
+        WHERE w.organization_id = t.organization_id
+          AND w.team_id = t.id
+          AND w.active = true
+          AND w.subscribing_uoa_user_id = ${principal.uoaUserId}
+      )
+      ON CONFLICT (idempotency_key) DO NOTHING
+      RETURNING id
+    )
+    SELECT
+      id AS "teamId",
+      organization_id AS "organizationId",
+      schema_version AS "schemaVersion",
+      policy_version AS "policyVersion"
+    FROM team_row
+  `
+  const current = rows[0]
+  if (current !== undefined) return current
+  tenantCache.delete(key)
+  return null
 }
 
 async function provisionTenant(

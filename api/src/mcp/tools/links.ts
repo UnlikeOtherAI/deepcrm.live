@@ -4,27 +4,23 @@ import {
   CrmUnlinkInput,
   ErrorCode,
   ServiceError,
-  type ActorContext,
 } from '@deepcrm/schemas'
 
-import type { AppDeps } from '../../deps.js'
 import { listRecordLinks } from '../../services/link-read.js'
 import { linkRecords, unlinkRecords } from '../../services/links.js'
-import { defineTool } from './register.js'
+import { defineStaticTool, type StaticToolRegistry } from './register.js'
 import { ok } from './result.js'
 
 function jsonResult(value: Record<string, unknown>) {
   return ok(value, JSON.stringify(value))
 }
 
-export function registerLinkTools(
-  server: Parameters<typeof defineTool>[0], ctx: ActorContext, deps: AppDeps,
-): void {
-  defineTool(server, {
+export function registerLinkTools(registry: StaticToolRegistry): void {
+  defineStaticTool(registry, {
     name: 'crm_link', title: 'Link records', group: 'links', access: 'standard',
     description: 'Relate two visible records with optional edge data. Cardinality replacements are returned in ended_links. Reusing an idempotency key with changed arguments fails.',
     input: CrmLink.in.shape,
-    handler: async (args) => {
+    handler: async (args, _mrtr, _extra, { deps, ctx }) => {
       const result = await linkRecords(deps, ctx, {
         relationType: args.relation_type,
         fromRecordId: args.from_record_id,
@@ -38,11 +34,11 @@ export function registerLinkTools(
     },
   })
 
-  defineTool(server, {
+  defineStaticTool(registry, {
     name: 'crm_unlink', title: 'Unlink records', group: 'links', access: 'standard',
     description: 'End an active link while retaining history. Identify it by link_id or a full relation triple; an ambiguous triple ends the newest active link.',
     input: CrmUnlinkInput.shape,
-    handler: async (args) => {
+    handler: async (args, _mrtr, _extra, { deps, ctx }) => {
       const common = { reason: args.reason }
       let result
       if (args.link_id !== undefined) {
@@ -68,11 +64,11 @@ export function registerLinkTools(
     },
   })
 
-  defineTool(server, {
+  defineStaticTool(registry, {
     name: 'crm_links_list', title: 'List record links', group: 'links', access: 'standard',
     description: 'List visible links for one visible record with related record summaries. Filter by relation and direction; include_history adds ended links. Cursor binds all filters.',
     input: CrmLinksList.in.shape,
-    handler: async (args) => jsonResult(await listRecordLinks(deps, ctx, {
+    handler: async (args, _mrtr, _extra, { deps, ctx }) => jsonResult(await listRecordLinks(deps, ctx, {
       recordId: args.record_id,
       relationType: args.relation_type,
       direction: args.direction,

@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto'
 
-import { canonicalJson, tenantWhere, type Db } from '@deepcrm/db'
-import { enqueue } from '@deepcrm/queue'
+import { canonicalJson, type Db } from '@deepcrm/db'
 import {
   ErrorCode,
   ServiceError,
@@ -81,7 +80,7 @@ function isReplayBoundedTool(tool: string): boolean {
     || tool === 'crm_webhook_delete'
 }
 
-async function enforceTokenVersion(
+export async function enforceTokenVersion(
   db: Db,
   principal: DelegatedPrincipal,
 ): Promise<void> {
@@ -103,39 +102,43 @@ export async function recordPrincipalSeen(
   principal: DelegatedPrincipal,
 ): Promise<void> {
   await enforceTokenVersion(db, principal)
-  await db.$transaction(async (tx) => {
-    await tx.principalLastSeen.upsert({
-      where: {
-        teamId_uoaUserId: {
-          teamId: ctx.tenant.teamId,
-          uoaUserId: principal.uoaUserId,
-        },
-      },
-      create: {
-        teamId: ctx.tenant.teamId,
-        uoaUserId: principal.uoaUserId,
-        lastSeenAt: ctx.now,
-      },
-      update: { lastSeenAt: ctx.now },
-    })
-    const activeWebhooks = await tx.webhook.count({
-      where: {
-        ...tenantWhere(ctx.tenant),
-        active: true,
-        subscribingUoaUserId: principal.uoaUserId,
-      },
-    })
-    if (activeWebhooks === 0) return
-    const bucket = Math.floor(ctx.now.getTime() / 30_000)
-    await enqueue(tx, {
-      ...ctx.tenant,
-      type: 'change.deliver',
-      payload: ctx.tenant,
-      idempotencyKey: `deliver-resume:${ctx.tenant.teamId}:${principal.uoaUserId}:${bucket}`,
-      priority: 100,
-      maxAttempts: 6,
-    })
-  })
+  const bucket = Math.floor(ctx.now.getTime() / 30_000)
+  const idempotencyKey = `deliver-resume:${ctx.tenant.teamId}:${principal.uoaUserId}:${bucket}`
+  const payload = JSON.stringify(ctx.tenant)
+  const visibleAt = new Date(0)
+  await db.$executeRaw`
+    WITH seen AS (
+      INSERT INTO principal_last_seen (team_id, uoa_user_id, last_seen_at)
+      VALUES (${ctx.tenant.teamId}::uuid, ${principal.uoaUserId}, ${ctx.now})
+      ON CONFLICT (team_id, uoa_user_id) DO UPDATE
+        SET last_seen_at = EXCLUDED.last_seen_at
+      RETURNING team_id
+    )
+    INSERT INTO queue_jobs (
+      id, organization_id, team_id, type, priority, payload,
+      idempotency_key, max_attempts, visible_at, created_at, updated_at
+    )
+    SELECT
+      gen_random_uuid(),
+      ${ctx.tenant.organizationId}::uuid,
+      ${ctx.tenant.teamId}::uuid,
+      'change.deliver',
+      100,
+      ${payload}::jsonb,
+      ${idempotencyKey},
+      6,
+      ${visibleAt},
+      CURRENT_TIMESTAMP,
+      CURRENT_TIMESTAMP
+    WHERE EXISTS (
+      SELECT 1 FROM webhooks w
+      WHERE w.organization_id = ${ctx.tenant.organizationId}::uuid
+        AND w.team_id = ${ctx.tenant.teamId}::uuid
+        AND w.active = true
+        AND w.subscribing_uoa_user_id = ${principal.uoaUserId}
+    )
+    ON CONFLICT (idempotency_key) DO NOTHING
+  `
 }
 
 export async function consumeSeenRequestId(
@@ -184,7 +187,6 @@ async function consumeRequestId(
   expiresAt: Date,
 ): Promise<boolean> {
   const now = ctx.now
-  await db.$executeRaw`DELETE FROM seen_request_ids WHERE expires_at <= ${now}`
   const inserted = await db.$queryRaw<Array<{ request_id: string }>>`
     INSERT INTO seen_request_ids (
       organization_id, team_id, app, request_id, tool, args_sha256, seen_at, expires_at
@@ -192,7 +194,14 @@ async function consumeRequestId(
       ${ctx.tenant.organizationId}::uuid, ${ctx.tenant.teamId}::uuid, ${ctx.app},
       ${requestId}, ${tool}, ${argsSha256}, ${now}, ${expiresAt}
     )
-    ON CONFLICT (team_id, request_id) DO NOTHING
+    ON CONFLICT (team_id, request_id) DO UPDATE
+      SET organization_id = EXCLUDED.organization_id,
+          app = EXCLUDED.app,
+          tool = EXCLUDED.tool,
+          args_sha256 = EXCLUDED.args_sha256,
+          seen_at = EXCLUDED.seen_at,
+          expires_at = EXCLUDED.expires_at
+      WHERE seen_request_ids.expires_at <= ${now}
     RETURNING request_id
   `
   return inserted.length === 1

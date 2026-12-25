@@ -1,4 +1,3 @@
-import { tenantWhere } from '@deepcrm/db'
 import {
   contactAttributes,
   FIRST_SOURCE_ATTRIBUTE_SLUGS,
@@ -10,8 +9,16 @@ import {
 } from '@deepcrm/schema-engine'
 import { SourceRef, type ActorContext } from '@deepcrm/schemas'
 
+const contactSlugsCache = new WeakMap<LoadedSchema, ReadonlySet<string>>()
+
 function contactSlugs(schema: LoadedSchema): ReadonlySet<string> {
-  return new Set(schema.objectTypes.flatMap((objectType) => contactAttributes(objectType).map((item) => item.slug)))
+  const cached = contactSlugsCache.get(schema)
+  if (cached !== undefined) return cached
+  const slugs = new Set(
+    schema.objectTypes.flatMap((objectType) => contactAttributes(objectType).map((item) => item.slug)),
+  )
+  contactSlugsCache.set(schema, slugs)
+  return slugs
 }
 
 /**
@@ -31,10 +38,7 @@ export async function recordContactPointWrite(
     && (change.kind === 'set' || change.kind === 'unset')
   ))
   if (changes.length === 0) return
-  const row = await tx.record.findFirst({
-    where: { ...tenantWhere(ctx.tenant), id: recordId }, select: { objectTypeId: true },
-  })
-  const objectType = row === null ? undefined : schema.objectTypesById.get(row.objectTypeId)
+  const objectType = schema.objectTypesById.get(result.record.objectTypeId)
   if (objectType === undefined) return
   const before: Record<string, JsonValue> = {}
   const after: Record<string, JsonValue> = {}

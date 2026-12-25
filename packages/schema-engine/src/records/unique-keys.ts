@@ -62,10 +62,6 @@ function duplicate(attribute: string, recordId?: string): ServiceError {
   })
 }
 
-function uniqueViolation(error: unknown): boolean {
-  return typeof error === 'object' && error !== null && 'code' in error && error.code === 'P2002'
-}
-
 export async function findUniqueRecord(
   tx: RecordTx,
   tenant: { organizationId: string; teamId: string },
@@ -79,42 +75,71 @@ export async function findUniqueRecord(
   return row?.recordId ?? null
 }
 
+export function uniqueKeysChanged(
+  objectType: LoadedObjectType,
+  before: Record<string, JsonValue>,
+  after: Record<string, JsonValue>,
+): boolean {
+  const prev = uniqueKeysForData(objectType, before)
+  const next = uniqueKeysForData(objectType, after)
+  if (prev.length !== next.length) return true
+  for (let i = 0; i < prev.length; i += 1) {
+    if (
+      prev[i]?.attributeId !== next[i]?.attributeId
+      || prev[i]?.normalizedHash !== next[i]?.normalizedHash
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
 export async function syncUniqueKeys(
   tx: RecordTx,
   schema: LoadedSchema,
   objectType: LoadedObjectType,
   recordId: string,
   data: Record<string, JsonValue>,
+  isNewRecord = false,
 ): Promise<void> {
   const keys = uniqueKeysForData(objectType, data)
-  await lockKeys(tx, schema.teamId, keys.map((key) => `${key.attributeId}:${key.normalizedHash}`))
-  await tx.recordUniqueKey.deleteMany({
-    where: { organizationId: objectType.organizationId, teamId: schema.teamId, recordId },
-  })
-  await tx.$executeRaw`SAVEPOINT unique_key_insert`
-  try {
-    for (const key of keys) {
-      await tx.recordUniqueKey.create({
-        data: {
-          organizationId: objectType.organizationId,
-          teamId: schema.teamId,
-          attributeId: key.attributeId,
-          recordId,
-          normalizedHash: key.normalizedHash,
-          normalizedValue: key.normalizedValue,
-        },
-      })
-    }
-    await tx.$executeRaw`RELEASE SAVEPOINT unique_key_insert`
-  } catch (error) {
-    await tx.$executeRaw`ROLLBACK TO SAVEPOINT unique_key_insert`
-    if (!uniqueViolation(error)) throw error
-    for (const key of keys) {
-      const conflict = await findUniqueRecord(
-        tx, { organizationId: objectType.organizationId, teamId: schema.teamId }, key.attributeId, key.normalizedHash,
-      )
-      if (conflict !== null) throw duplicate(key.attributeSlug, conflict)
-    }
-    throw error
+  if (keys.length === 0) {
+    if (isNewRecord || !objectType.attributes.some((attribute) => attribute.isUnique)) return
+    await tx.recordUniqueKey.deleteMany({
+      where: { organizationId: objectType.organizationId, teamId: schema.teamId, recordId },
+    })
+    return
   }
+  await lockKeys(tx, schema.teamId, keys.map((key) => `${key.attributeId}:${key.normalizedHash}`))
+  if (!isNewRecord) {
+    await tx.recordUniqueKey.deleteMany({
+      where: { organizationId: objectType.organizationId, teamId: schema.teamId, recordId },
+    })
+  }
+  // Advisory key locks serialize concurrent writers for every (attributeId, normalizedHash),
+  // so skipDuplicates detects real collisions without per-write SAVEPOINT round-trips.
+  const inserted = await tx.recordUniqueKey.createMany({
+    data: keys.map((key) => ({
+      organizationId: objectType.organizationId,
+      teamId: schema.teamId,
+      attributeId: key.attributeId,
+      recordId,
+      normalizedHash: key.normalizedHash,
+      normalizedValue: key.normalizedValue,
+    })),
+    skipDuplicates: true,
+  })
+  if (inserted.count === keys.length) return
+  for (const key of keys) {
+    const conflict = await findUniqueRecord(
+      tx, { organizationId: objectType.organizationId, teamId: schema.teamId }, key.attributeId, key.normalizedHash,
+    )
+    if (conflict !== null && conflict !== recordId) throw duplicate(key.attributeSlug, conflict)
+  }
+  const firstDuplicate = keys.find((key, index) => (
+    keys.findIndex((other) => (
+      other.attributeId === key.attributeId && other.normalizedHash === key.normalizedHash
+    )) !== index
+  ))
+  throw duplicate(firstDuplicate?.attributeSlug ?? keys[0]?.attributeSlug ?? 'unknown')
 }
