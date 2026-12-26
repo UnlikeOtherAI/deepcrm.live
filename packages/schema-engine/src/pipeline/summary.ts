@@ -1,4 +1,4 @@
-import { Prisma, tenantWhere, type Db, type TenantRef } from '@deepcrm/db'
+import { Prisma, type Db, type TenantRef } from '@deepcrm/db'
 import {
   ErrorCode,
   ServiceError,
@@ -10,6 +10,7 @@ import Decimal from 'decimal.js'
 import { z } from 'zod'
 
 import { compileRecordSet } from '../query/compile.js'
+import type { QueryPolicyHints } from '../records/visibility.js'
 import type { LoadedAttribute, LoadedObjectType, LoadedSchema } from '../schema/load.js'
 
 export type PipelineSummaryTx = Pick<Db, '$queryRaw' | 'pipeline' | 'pipelineStage'>
@@ -19,6 +20,7 @@ export type PipelineSummaryInput = Readonly<{
   amountAttribute?: string
   filter?: Filter
   since?: Date
+  policyHints?: QueryPolicyHints
 }>
 
 export type PipelineStageSummary = Readonly<{
@@ -70,35 +72,31 @@ function invalid(path: string, message: string): never {
   })
 }
 
-async function pipeline(
-  tx: PipelineSummaryTx,
-  tenant: TenantRef,
+function resolvePipelineAndStages(
+  schema: LoadedSchema,
   objectType: LoadedObjectType,
   slug: string | undefined,
-): Promise<{ id: string; slug: string }> {
-  const found = await tx.pipeline.findFirst({
-    where: {
-      ...tenantWhere(tenant),
-      objectTypeId: objectType.id,
-      archivedAt: null,
-      ...(slug === undefined ? { isDefault: true } : { slug }),
-    },
-    select: { id: true, slug: true },
-  })
-  if (found === null) {
+): { pipeline: { id: string; slug: string }; stages: readonly Stage[] } {
+  const candidates = schema.pipelinesByObjectTypeId.get(objectType.id) ?? []
+  const found = candidates.find((candidate) => (
+    candidate.archivedAt === null
+    && (slug === undefined ? candidate.isDefault : candidate.slug === slug)
+  ))
+  if (found === undefined) {
     throw new ServiceError(ErrorCode.NOT_FOUND, 'Pipeline not found')
   }
-  return found
-}
-
-async function stages(tx: PipelineSummaryTx, tenant: TenantRef, pipelineId: string): Promise<readonly Stage[]> {
-  const rows = await tx.pipelineStage.findMany({
-    where: { ...tenantWhere(tenant), pipelineId, archivedAt: null },
-    orderBy: [{ position: 'asc' }, { slug: 'asc' }],
-    select: { id: true, slug: true, name: true, position: true, category: true },
-  })
-  if (rows.length === 0) schemaConflict('pipeline_has_no_active_stages')
-  return rows
+  const activeStages: Stage[] = found.stages
+    .filter((stage) => stage.archivedAt === null)
+    .map((stage) => ({
+      id: stage.id,
+      slug: stage.slug,
+      name: stage.name,
+      position: stage.position,
+      category: stage.category,
+    }))
+    .sort((left, right) => left.position - right.position || left.slug.localeCompare(right.slug))
+  if (activeStages.length === 0) schemaConflict('pipeline_has_no_active_stages')
+  return { pipeline: { id: found.id, slug: found.slug }, stages: activeStages }
 }
 
 function attribute(
@@ -194,13 +192,15 @@ export async function pipelineSummary(
   if (input.since !== undefined && Number.isNaN(input.since.getTime())) {
     invalid('/since', 'Must be a valid Date')
   }
-  const selectedPipeline = await pipeline(tx, tenant, objectType, input.pipeline)
-  const selectedStages = await stages(tx, tenant, selectedPipeline.id)
+  const { pipeline: selectedPipeline, stages: selectedStages } = resolvePipelineAndStages(
+    schema, objectType, input.pipeline,
+  )
   const amountAttribute = attribute(schema, objectType, input.amountAttribute)
   const currency = fixedCurrency(amountAttribute)
   const access = compileRecordSet(tenant, ctx, schema, objectType, {
     ...(input.filter === undefined ? {} : { filter: input.filter }),
     attributes: amountAttribute === undefined ? [] : [amountAttribute],
+    ...(input.policyHints === undefined ? {} : { policyHints: input.policyHints }),
   })
   const amount = amountParts(amountAttribute, currency)
   const since = input.since === undefined

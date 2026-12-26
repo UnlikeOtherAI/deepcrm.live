@@ -34,6 +34,11 @@ model Team {
   name                   String
   schemaVersion          Int          @default(0) @map("schema_version")
   policyVersion          Int          @default(0) @map("policy_version")
+  // Raw SQL columns added in 20261020110000_perf_revisions_and_indexes:
+  //   policy_revision BIGINT NOT NULL DEFAULT 0 (trigger-maintained on policy_rules/policy_bindings)
+  //   active_webhook_count INTEGER NOT NULL DEFAULT 0 (trigger-maintained on webhooks)
+  // Kept out of the Prisma model so historical migration tests calling seedTenant()
+  // before 20261020110000 remain compatible; read directly in tenancy raw SQL.
   // Commit-ordered change-feed sequence. Allocated via
   // `UPDATE teams SET feed_seq = feed_seq + n ... RETURNING` in applyWrite
   // AFTER all data/links writes and change-intent formation but BEFORE the

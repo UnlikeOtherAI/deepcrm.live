@@ -60,10 +60,10 @@ import {
 import { inputRequired, verifyRequestState, type MrtrInput } from './input-required.js'
 import { withStaticApproval } from './approval.js'
 import { defineStaticTool, type StaticToolRegistry } from './register.js'
-import { ok } from './result.js'
+import { okJson } from './result.js'
 
 function jsonResult<T extends Record<string, unknown>>(value: T) {
-  return ok(value, JSON.stringify(value))
+  return okJson(value)
 }
 
 function argumentsHash(args: Record<string, unknown>): string {

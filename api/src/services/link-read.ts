@@ -1,8 +1,7 @@
-import { canonicalJson, tenantWhere } from '@deepcrm/db'
+import { canonicalJson } from '@deepcrm/db'
 import {
   getAttributeType,
   listLinks,
-  loadSchema,
   type LoadedRelationType,
   type LoadedSchema,
 } from '@deepcrm/schema-engine'
@@ -14,11 +13,14 @@ import {
   Slug,
   Uuid,
   type ActorContext,
+  type AttributeSpec as AttributeSpecType,
   type SecretBox,
   onBehalfOfUserId,
 } from '@deepcrm/schemas'
+import type { z } from 'zod'
 
 import type { AppDeps } from '../deps.js'
+import { loadRequestSchema } from './context.js'
 import {
   loadPolicyEvaluator,
   type PolicyDecision,
@@ -27,7 +29,7 @@ import {
   type PolicyScopeRef,
 } from './policy.js'
 import { recordBoundary } from './record-boundary.js'
-import { findVisibleLiveRecords, resolveVisibleRecord } from './record-visibility.js'
+import { visibleWhere } from './record-visibility.js'
 
 export type LinkListInput = {
   recordId: string
@@ -222,24 +224,32 @@ function relationForEntry(schema: LoadedSchema, entry: LinkEntry): LoadedRelatio
   return relation
 }
 
-function validatedEdgeData(relation: LoadedRelationType, entry: LinkEntry): Record<string, unknown> {
-  const parsedSpecs = AttributeSpec.array().safeParse(relation.edgeAttributes)
-  const stored = entry.link.data
-  if (
-    !parsedSpecs.success
-    || typeof stored !== 'object'
-    || stored === null
-    || Array.isArray(stored)
-  ) {
-    throw new ServiceError(ErrorCode.SCHEMA_CONFLICT, 'Stored link data is invalid')
+type CompiledEdgeValidator = {
+  specs: readonly AttributeSpecType[]
+  schemasBySlug: ReadonlyMap<string, z.ZodType>
+}
+
+const compiledEdgeCache = new WeakMap<LoadedRelationType, CompiledEdgeValidator>()
+
+function compiledEdgeValidator(
+  schema: LoadedSchema,
+  relation: LoadedRelationType,
+): CompiledEdgeValidator {
+  const cached = compiledEdgeCache.get(relation)
+  if (cached !== undefined) return cached
+  const preParsed = schema.parsedEdgeAttributesByRelationId.get(relation.id)
+  let specs: readonly AttributeSpecType[]
+  if (preParsed !== undefined) {
+    specs = preParsed
+  } else {
+    const parsedSpecs = AttributeSpec.array().safeParse(relation.edgeAttributes)
+    if (!parsedSpecs.success) {
+      throw new ServiceError(ErrorCode.SCHEMA_CONFLICT, 'Stored link data is invalid')
+    }
+    specs = parsedSpecs.data
   }
-  const specs = new Map(parsedSpecs.data.map((spec) => [spec.slug, spec]))
-  if (Object.keys(stored).some((slug) => !specs.has(slug))) {
-    throw new ServiceError(ErrorCode.SCHEMA_CONFLICT, 'Stored link data is invalid')
-  }
-  for (const [slug, value] of Object.entries(stored)) {
-    const spec = specs.get(slug)
-    if (spec === undefined) throw new ServiceError(ErrorCode.SCHEMA_CONFLICT, 'Stored link data is invalid')
+  const schemasBySlug = new Map<string, z.ZodType>()
+  for (const spec of specs) {
     const definition = getAttributeType(spec.type)
     const config = definition.configSchema.safeParse(Object.fromEntries(
       Object.entries(spec.config ?? {}).filter(([key]) => key !== 'type'),
@@ -248,31 +258,52 @@ function validatedEdgeData(relation: LoadedRelationType, entry: LinkEntry): Reco
     const valueSchema = spec.is_multi
       ? definition.valueSchema(config.data).array()
       : definition.valueSchema(config.data)
-    if (!valueSchema.safeParse(value).success) {
+    schemasBySlug.set(spec.slug, valueSchema)
+  }
+  const compiled: CompiledEdgeValidator = { specs, schemasBySlug }
+  compiledEdgeCache.set(relation, compiled)
+  return compiled
+}
+
+function validatedEdgeData(
+  schema: LoadedSchema,
+  relation: LoadedRelationType,
+  entry: LinkEntry,
+): { stored: Record<string, unknown>; specs: readonly AttributeSpecType[] } {
+  const stored = entry.link.data
+  if (typeof stored !== 'object' || stored === null || Array.isArray(stored)) {
+    throw new ServiceError(ErrorCode.SCHEMA_CONFLICT, 'Stored link data is invalid')
+  }
+  const compiled = compiledEdgeValidator(schema, relation)
+  for (const key in stored) {
+    if (!Object.prototype.hasOwnProperty.call(stored, key)) continue
+    const valueSchema = compiled.schemasBySlug.get(key)
+    if (valueSchema === undefined || !valueSchema.safeParse(stored[key]).success) {
       throw new ServiceError(ErrorCode.SCHEMA_CONFLICT, 'Stored link data is invalid')
     }
   }
-  return stored
+  return { stored, specs: compiled.specs }
 }
 
 function redactedEdgeData(
   ctx: ActorContext,
+  schema: LoadedSchema,
   relation: LoadedRelationType,
   entry: LinkEntry,
   anchor: RelatedRow,
   related: RelatedRow,
   evaluator: PolicyEvaluator,
 ): Record<string, unknown> {
-  const stored = validatedEdgeData(relation, entry)
-  const specs = AttributeSpec.array().parse(relation.edgeAttributes)
-  return Object.fromEntries(specs.flatMap((spec) => {
+  const { stored, specs } = validatedEdgeData(schema, relation, entry)
+  if (specs.length === 0) return {}
+  const out: Record<string, unknown> = {}
+  for (const spec of specs) {
     const value = stored[spec.slug]
-    if (value === undefined) return []
-    const decision = evaluator.evaluate(attributeRequest(
-      ctx, anchor, related, spec.sensitivity,
-    ))
-    return permitted(decision) ? [[spec.slug, value]] : []
-  }))
+    if (value === undefined) continue
+    const decision = evaluator.evaluate(attributeRequest(ctx, anchor, related, spec.sensitivity))
+    if (permitted(decision)) out[spec.slug] = value
+  }
+  return out
 }
 
 async function deniedAnchor(
@@ -306,6 +337,7 @@ async function deniedAnchor(
 
 function linkOut(
   ctx: ActorContext,
+  schema: LoadedSchema,
   entry: LinkEntry,
   relation: LoadedRelationType,
   anchor: RelatedRow,
@@ -318,10 +350,37 @@ function linkOut(
     from_record_id: entry.link.fromRecordId,
     to_record_id: entry.link.toRecordId,
     label: entry.link.label,
-    data: redactedEdgeData(ctx, relation, entry, anchor, related, evaluator),
+    data: redactedEdgeData(ctx, schema, relation, entry, anchor, related, evaluator),
     active_from: entry.link.activeFrom.toISOString(),
     active_until: entry.link.activeUntil?.toISOString() ?? null,
   }
+}
+
+async function resolveVisibleAnchor(
+  deps: AppDeps,
+  ctx: ActorContext,
+  recordId: string,
+): Promise<RelatedRow> {
+  const original = await deps.db.record.findFirst({
+    where: { ...visibleWhere(ctx), id: recordId },
+    select: { id: true, objectTypeId: true, displayName: true, mergedIntoId: true, erasedAt: true },
+  })
+  if (original === null) throw new ServiceError(ErrorCode.NOT_FOUND, 'Record not found')
+  if (original.mergedIntoId === null) {
+    if (original.erasedAt !== null) throw new ServiceError(ErrorCode.NOT_FOUND, 'Record not found')
+    return { id: original.id, objectTypeId: original.objectTypeId, displayName: original.displayName }
+  }
+  const survivor = await deps.db.record.findFirst({
+    where: { ...visibleWhere(ctx), id: original.mergedIntoId },
+    select: { id: true, objectTypeId: true, displayName: true, deletedAt: true, erasedAt: true, mergedIntoId: true },
+  })
+  if (survivor === null) throw new ServiceError(ErrorCode.NOT_FOUND, 'Record not found')
+  if (survivor.deletedAt !== null || survivor.erasedAt !== null || survivor.mergedIntoId !== null) {
+    throw new ServiceError(ErrorCode.MERGED, 'Merged record survivor is unavailable', {
+      redirect_to: survivor.id,
+    })
+  }
+  return { id: survivor.id, objectTypeId: survivor.objectTypeId, displayName: survivor.displayName }
 }
 
 export async function listRecordLinks(
@@ -331,42 +390,37 @@ export async function listRecordLinks(
 ): Promise<LinkListResult> {
   return recordBoundary(deps.db, deps.ids, ctx, async () => {
     const normalized = normalize(input)
-    const anchorVisible = (await resolveVisibleRecord(deps.db, ctx, normalized.recordId)).record
-    const anchorState = await deps.db.record.findFirst({
-      where: { ...tenantWhere(ctx.tenant), id: anchorVisible.id },
-      select: { id: true, objectTypeId: true, displayName: true, erasedAt: true },
-    })
-    if (anchorState === null || anchorState.erasedAt !== null) {
-      throw new ServiceError(ErrorCode.NOT_FOUND, 'Record not found')
-    }
-    const anchor: RelatedRow = anchorState
     const cursor = openCursor(deps.secretBox, input.cursor, ctx, normalized)
-    const schema = await loadSchema(deps.db, ctx.tenant)
+    const [anchor, schema] = await Promise.all([
+      resolveVisibleAnchor(deps, ctx, normalized.recordId),
+      loadRequestSchema(deps, ctx),
+    ])
     const entries = (await listLinks(deps.db, ctx, schema, {
-      recordId: anchorVisible.id,
+      recordId: anchor.id,
       ...(normalized.relationType === undefined ? {} : { relationType: normalized.relationType }),
       direction: normalized.direction,
       includeHistory: normalized.includeHistory,
+      skipAnchorCheck: true,
     })).filter((entry) => afterCursor(entry, cursor))
-    const visibleRelated = await findVisibleLiveRecords(
-      deps.db, ctx, entries.map((entry) => entry.relatedRecordId),
-    )
-    const visibleIds = new Set(visibleRelated.map((record) => record.id))
-    const relatedRows = visibleIds.size === 0 ? [] : await deps.db.record.findMany({
-      where: {
-        ...tenantWhere(ctx.tenant), id: { in: [...visibleIds] }, deletedAt: null,
-        mergedIntoId: null, erasedAt: null,
-      },
-      select: { id: true, objectTypeId: true, displayName: true },
-    })
+    const relatedIds = [...new Set(entries.map((entry) => entry.relatedRecordId))]
+    const [relatedRows, evaluator] = await Promise.all([
+      relatedIds.length === 0 ? Promise.resolve([]) : deps.db.record.findMany({
+        where: {
+          ...visibleWhere(ctx),
+          id: { in: relatedIds },
+          deletedAt: null,
+          mergedIntoId: null,
+          erasedAt: null,
+        },
+        select: { id: true, objectTypeId: true, displayName: true },
+      }),
+      loadPolicyEvaluator(deps.db, ctx, [
+        { resourceType: 'record', action: 'view', scopes: [{ scope: 'team', id: ctx.tenant.teamId }] },
+        { resourceType: 'link', action: 'view', scopes: [{ scope: 'team', id: ctx.tenant.teamId }] },
+        { resourceType: 'attribute', action: 'view', scopes: [{ scope: 'team', id: ctx.tenant.teamId }] },
+      ]),
+    ])
     const relatedById = new Map(relatedRows.map((record) => [record.id, record]))
-    const requests: PolicyRequest[] = [
-      recordRequest(ctx, anchor),
-      ...relatedRows.map((related) => recordRequest(ctx, related)),
-      ...relatedRows.map((related) => linkRequest(ctx, anchor, related)),
-      { resourceType: 'attribute', action: 'view', scopes: [{ scope: 'team', id: ctx.tenant.teamId }] },
-    ]
-    const evaluator = await loadPolicyEvaluator(deps.db, ctx, requests)
     await deniedAnchor(deps, ctx, anchor, evaluator.evaluate(recordRequest(ctx, anchor)))
     const visible = entries.flatMap((entry) => {
       const related = relatedById.get(entry.relatedRecordId)
@@ -377,7 +431,7 @@ export async function listRecordLinks(
       const objectType = schema.objectTypesById.get(related.objectTypeId)
       if (objectType === undefined) return []
       return [{
-        link: linkOut(ctx, entry, relation, anchor, related, evaluator),
+        link: linkOut(ctx, schema, entry, relation, anchor, related, evaluator),
         related: { id: related.id, object_type: objectType.slug, display_name: related.displayName },
       }]
     })

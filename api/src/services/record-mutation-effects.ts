@@ -1,6 +1,8 @@
 import type { Db, Prisma } from '@deepcrm/db'
 import { enqueue, type QueueEnqueueTx } from '@deepcrm/queue'
+import type { LoadedSchema } from '@deepcrm/schema-engine'
 import { ErrorCode, requireOnBehalfOf, ServiceError, type ActorContext } from '@deepcrm/schemas'
+import { getRequestActiveWebhookCount } from './context.js'
 
 type RawQueryFn = <T = unknown>(
   query: TemplateStringsArray,
@@ -13,19 +15,21 @@ export async function enqueueDerivedRefresh(
   ctx: ActorContext,
   touchedRecordIds: readonly string[],
   idempotencyKey: string,
+  schema?: LoadedSchema,
 ): Promise<void> {
+  if (schema !== undefined && !schema.hasDerivedAttributes) return
   const sourceRecordIds = [...new Set(touchedRecordIds)].sort()
   if (sourceRecordIds.length === 0) return
   await enqueue(tx, {
     organizationId: ctx.tenant.organizationId,
     teamId: ctx.tenant.teamId,
     type: 'derived.refresh',
-      payload: {
-        organizationId: ctx.tenant.organizationId,
-        teamId: ctx.tenant.teamId,
-        sourceRecordIds,
-        actorContext: actorContextPayload(ctx),
-      },
+    payload: {
+      organizationId: ctx.tenant.organizationId,
+      teamId: ctx.tenant.teamId,
+      sourceRecordIds,
+      actorContext: actorContextPayload(ctx),
+    },
     idempotencyKey,
     priority: 90,
   })
@@ -71,15 +75,44 @@ async function loadMutationTargets(
   tx: MutationEffectsTx,
   ctx: ActorContext,
   includeDynamicLists: boolean,
+  schema?: LoadedSchema,
 ): Promise<{ dynamicLists: DynamicListRow[]; hasActiveWebhooks: boolean }> {
-  if (tx.$queryRaw !== undefined) {
-    const rows = await tx.$queryRaw<Array<{ hasWebhooks: boolean; lists: DynamicListRow[] }>>`
-      SELECT
-        EXISTS (
+  const knownWebhookCount = getRequestActiveWebhookCount(ctx)
+  if (schema !== undefined) {
+    const dynamicLists: DynamicListRow[] = includeDynamicLists
+      ? schema.dynamicLists
+        .map((list) => ({ id: list.id, evaluationVersion: list.evaluationVersion }))
+        .sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))
+      : []
+    if (knownWebhookCount !== undefined) {
+      return { dynamicLists, hasActiveWebhooks: knownWebhookCount > 0 }
+    }
+    if (tx.$queryRaw !== undefined) {
+      const rows = await tx.$queryRaw<Array<{ hasWebhooks: boolean }>>`
+        SELECT EXISTS (
           SELECT 1 FROM webhooks
           WHERE organization_id = ${ctx.tenant.organizationId}::uuid
             AND team_id = ${ctx.tenant.teamId}::uuid
             AND active = true
+        ) AS "hasWebhooks"
+      `
+      return { dynamicLists, hasActiveWebhooks: rows[0]?.hasWebhooks ?? false }
+    }
+    const activeWebhooks = await tx.webhook.count({
+      where: { organizationId: ctx.tenant.organizationId, teamId: ctx.tenant.teamId, active: true },
+    })
+    return { dynamicLists, hasActiveWebhooks: activeWebhooks > 0 }
+  }
+  if (tx.$queryRaw !== undefined) {
+    const rows = await tx.$queryRaw<Array<{ hasWebhooks: boolean; lists: DynamicListRow[] }>>`
+      SELECT
+        ${knownWebhookCount !== undefined ? knownWebhookCount > 0 : false} OR (
+          ${knownWebhookCount === undefined} AND EXISTS (
+            SELECT 1 FROM webhooks
+            WHERE organization_id = ${ctx.tenant.organizationId}::uuid
+              AND team_id = ${ctx.tenant.teamId}::uuid
+              AND active = true
+          )
         ) AS "hasWebhooks",
         CASE WHEN ${includeDynamicLists} THEN COALESCE((
           SELECT jsonb_agg(
@@ -105,10 +138,12 @@ async function loadMutationTargets(
       orderBy: { id: 'asc' },
     })
     : []
-  const activeWebhooks = await tx.webhook.count({
-    where: { organizationId: ctx.tenant.organizationId, teamId: ctx.tenant.teamId, active: true },
-  })
-  return { dynamicLists, hasActiveWebhooks: activeWebhooks > 0 }
+  const hasActiveWebhooks = knownWebhookCount !== undefined
+    ? knownWebhookCount > 0
+    : (await tx.webhook.count({
+      where: { organizationId: ctx.tenant.organizationId, teamId: ctx.tenant.teamId, active: true },
+    })) > 0
+  return { dynamicLists, hasActiveWebhooks }
 }
 
 export async function enqueueRecordMutationEffects(
@@ -116,13 +151,14 @@ export async function enqueueRecordMutationEffects(
   ctx: ActorContext,
   sequences: readonly number[],
   touchedRecordIds: readonly string[],
+  schema?: LoadedSchema,
 ): Promise<void> {
   const lastSeq = sequences.at(-1)
   if (lastSeq === undefined || touchedRecordIds.length === 0) {
     throw new ServiceError(ErrorCode.INTERNAL, 'Changed record result is incomplete')
   }
   const hasPerson = ctx.onBehalfOf !== null
-  const { dynamicLists, hasActiveWebhooks } = await loadMutationTargets(tx, ctx, hasPerson)
+  const { dynamicLists, hasActiveWebhooks } = await loadMutationTargets(tx, ctx, hasPerson, schema)
   const visibleNow = new Date(0)
   const jobs: Prisma.QueueJobCreateManyInput[] = []
   for (const recordId of touchedRecordIds) {
@@ -140,40 +176,47 @@ export async function enqueueRecordMutationEffects(
   // write was made for. A subject-attested write is made for nobody, so they
   // refresh on the next write made for a person; search and the feed refresh now.
   if (hasPerson) {
-    const sourceRecordIds = [...new Set(touchedRecordIds)].sort()
-    const actorPayload = actorContextPayload(ctx)
-    if (sourceRecordIds.length > 0) {
-      jobs.push({
-        organizationId: ctx.tenant.organizationId,
-        teamId: ctx.tenant.teamId,
-        type: 'derived.refresh',
-        payload: {
+    const shouldEnqueueDerived = schema === undefined || schema.hasDerivedAttributes
+    const actorPayload = (shouldEnqueueDerived || dynamicLists.length > 0)
+      ? actorContextPayload(ctx)
+      : undefined
+    if (shouldEnqueueDerived && actorPayload !== undefined) {
+      const sourceRecordIds = [...new Set(touchedRecordIds)].sort()
+      if (sourceRecordIds.length > 0) {
+        jobs.push({
           organizationId: ctx.tenant.organizationId,
           teamId: ctx.tenant.teamId,
-          sourceRecordIds,
-          actorContext: actorPayload,
-        },
-        idempotencyKey: `derived:${ctx.tenant.teamId}:${lastSeq}`,
-        visibleAt: visibleNow,
-        priority: 90,
-      })
+          type: 'derived.refresh',
+          payload: {
+            organizationId: ctx.tenant.organizationId,
+            teamId: ctx.tenant.teamId,
+            sourceRecordIds,
+            actorContext: actorPayload,
+          },
+          idempotencyKey: `derived:${ctx.tenant.teamId}:${lastSeq}`,
+          visibleAt: visibleNow,
+          priority: 90,
+        })
+      }
     }
-    for (const list of dynamicLists) {
-      jobs.push({
-        organizationId: ctx.tenant.organizationId,
-        teamId: ctx.tenant.teamId,
-        type: 'list.refresh',
-        payload: {
+    if (actorPayload !== undefined) {
+      for (const list of dynamicLists) {
+        jobs.push({
           organizationId: ctx.tenant.organizationId,
           teamId: ctx.tenant.teamId,
-          listId: list.id,
-          evaluationVersion: list.evaluationVersion,
-          actorContext: actorPayload,
-        },
-        idempotencyKey: `list:${ctx.tenant.teamId}:${list.id}:${list.evaluationVersion}:${lastSeq}`,
-        visibleAt: visibleNow,
-        priority: 80,
-      })
+          type: 'list.refresh',
+          payload: {
+            organizationId: ctx.tenant.organizationId,
+            teamId: ctx.tenant.teamId,
+            listId: list.id,
+            evaluationVersion: list.evaluationVersion,
+            actorContext: actorPayload,
+          },
+          idempotencyKey: `list:${ctx.tenant.teamId}:${list.id}:${list.evaluationVersion}:${lastSeq}`,
+          visibleAt: visibleNow,
+          priority: 80,
+        })
+      }
     }
   }
   if (hasActiveWebhooks) {

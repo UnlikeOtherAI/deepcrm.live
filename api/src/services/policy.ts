@@ -7,6 +7,13 @@ import {
   type PolicyScope,
 } from '@deepcrm/db'
 import type { ActorContext } from '@deepcrm/schemas'
+import { getRequestPolicyRevision } from './context.js'
+import {
+  classifyPolicyConditions,
+  loadCachedPolicyEvaluator,
+  type IndexedRule,
+  type RawQueryFn,
+} from './policy-cache.js'
 
 export { seedDefaultPolicies } from './policy-seed.js'
 
@@ -22,8 +29,6 @@ export type PolicyEvaluator = {
   evaluate: (request: PolicyRequest) => PolicyDecision
   hasRecordScopedRule: (resourceType: PolicyResourceType, action: PolicyAction) => boolean
 }
-
-type Sensitivity = NonNullable<PolicyRequest['sensitivity']>
 
 const defaultDenied = new Set<PolicyAction>([
   'define',
@@ -45,27 +50,8 @@ function directClientRequiresGrant(request: PolicyRequest): boolean {
     || (request.resourceType === 'webhook' && request.action === 'admin')
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
 function isHardDenied(decision: PolicyDecision): boolean {
   return !decision.allowed && !decision.requiresApproval
-}
-
-type IndexedRule = {
-  scope: PolicyScope
-  scopeId: string
-  resourceType: PolicyResourceType
-  action: PolicyAction
-  effect: PolicyEffect
-  priority: number
-  requiresApproval: boolean
-  conditionKind: 'unconditional' | 'sensitivity' | 'invalid'
-  conditionSensitivity: Sensitivity | undefined
-  isHuman: boolean
-  isAgent: boolean
-  isDirect: boolean
 }
 
 type RawPolicyRow = {
@@ -80,24 +66,6 @@ type RawPolicyRow = {
   isHuman: boolean
   isAgent: boolean
   isDirect: boolean
-}
-
-function classifyConditions(value: unknown): {
-  conditionKind: 'unconditional' | 'sensitivity' | 'invalid'
-  conditionSensitivity: Sensitivity | undefined
-} {
-  if (value === null || value === undefined) {
-    return { conditionKind: 'unconditional', conditionSensitivity: undefined }
-  }
-  if (!isRecord(value)) return { conditionKind: 'invalid', conditionSensitivity: undefined }
-  const keys = Object.keys(value)
-  if (keys.length === 1 && keys[0] === 'sensitivity') {
-    const raw = value['sensitivity']
-    if (raw === 'public' || raw === 'internal' || raw === 'confidential' || raw === 'restricted') {
-      return { conditionKind: 'sensitivity', conditionSensitivity: raw }
-    }
-  }
-  return { conditionKind: 'invalid', conditionSensitivity: undefined }
 }
 
 function matchesCondition(rule: IndexedRule, sensitivity: PolicyRequest['sensitivity']): boolean {
@@ -213,10 +181,6 @@ function requestKey(request: PolicyRequest): string {
   return `${request.resourceType}:${request.action}`
 }
 
-type RawQueryFn = <T = unknown>(
-  query: TemplateStringsArray,
-  ...values: unknown[]
-) => Promise<T>
 type PolicyReadDb = Pick<Db, 'policyRule'> & { $queryRaw?: RawQueryFn }
 
 async function loadPolicyRowsRaw(
@@ -243,7 +207,10 @@ async function loadPolicyRowsRaw(
   if (isAgent) relevantPreds.push(agentPred)
   if (isDirect) relevantPreds.push(directPred)
   const pairPred = Prisma.join(
-    pairs.map((pair) => Prisma.sql`(p.resource_type = ${pair.resourceType}::"PolicyResourceType" AND p.action = ${pair.action}::"PolicyAction")`),
+    pairs.map((pair) => Prisma.sql`(
+      p.resource_type = ${pair.resourceType}::"PolicyResourceType"
+      AND p.action = ${pair.action}::"PolicyAction"
+    )`),
     ' OR ',
   )
   const rows = await queryRaw<RawPolicyRow[]>`
@@ -275,7 +242,7 @@ async function loadPolicyRowsRaw(
     effect: row.effect,
     priority: row.priority,
     requiresApproval: row.requiresApproval,
-    ...classifyConditions(row.conditions),
+    ...classifyPolicyConditions(row.conditions),
     isHuman: row.isHuman,
     isAgent: row.isAgent,
     isDirect: row.isDirect,
@@ -313,7 +280,7 @@ async function loadPolicyRowsPrisma(
     effect: rule.effect,
     priority: rule.priority,
     requiresApproval: rule.requiresApproval,
-    ...classifyConditions(rule.conditions),
+    ...classifyPolicyConditions(rule.conditions),
     isHuman: rule.bindings.some((binding) => humanIds.has(`${binding.actorType}:${binding.actorId}`)),
     isAgent: rule.bindings.some((binding) => binding.actorType === 'agent' && agentIds.has(binding.actorId)),
     isDirect: rule.bindings.some((binding) => binding.actorType === 'agent' && binding.actorId === 'agent:direct:*'),
@@ -324,9 +291,19 @@ export async function loadPolicyEvaluator(
   db: PolicyReadDb,
   ctx: ActorContext,
   requests: readonly PolicyRequest[],
+  bypassCache = false,
 ): Promise<PolicyEvaluator> {
   if (ctx.onBehalfOf === null || requests.length === 0) {
     return buildIndexedEvaluator(ctx, [])
+  }
+  const policyRevision = bypassCache ? undefined : getRequestPolicyRevision(ctx)
+  if (policyRevision !== undefined && db.$queryRaw !== undefined) {
+    return loadCachedPolicyEvaluator(
+      db.$queryRaw.bind(db),
+      ctx,
+      policyRevision,
+      buildIndexedEvaluator,
+    )
   }
   const distinct = new Map<string, PolicyRequest>()
   for (const request of requests) {

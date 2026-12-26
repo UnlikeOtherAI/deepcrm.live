@@ -27,6 +27,7 @@ export type QueryInput = {
   after?: QueryCursorState
   limit?: number
   includeTotal?: boolean
+  projectAttributes?: readonly string[]
   policyHints?: QueryPolicyHints
 }
 

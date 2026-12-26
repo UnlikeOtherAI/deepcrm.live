@@ -148,7 +148,7 @@ describe('link service security boundaries', () => {
           const result = await query(args)
           if (model === 'RecordLink' && operation === 'findMany') {
             recordLinkReads += 1
-            if (recordLinkReads === 2) {
+            if (recordLinkReads === 1) {
               injected = true
               await addLinkPolicy(db, target.tenant, 'link', 'deny', userId)
             }

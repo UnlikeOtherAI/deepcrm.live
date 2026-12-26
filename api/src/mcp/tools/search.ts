@@ -3,7 +3,7 @@ import { CrmFindDuplicatesToolInputShape, CrmSearchInputShape } from '@deepcrm/s
 import { searchRecords } from '../../services/search.js'
 import { enqueueFindDuplicates } from '../../services/duplicates.js'
 import { defineStaticTool, type StaticToolRegistry } from './register.js'
-import { ok, taskCreated } from './result.js'
+import { okJson, taskCreated } from './result.js'
 
 export function registerSearchTools(registry: StaticToolRegistry): void {
   defineStaticTool(registry, {
@@ -18,7 +18,7 @@ export function registerSearchTools(registry: StaticToolRegistry): void {
         mode: args.mode,
         limit: args.limit,
       })
-      return ok(result, JSON.stringify(result))
+      return okJson(result)
     },
   })
   defineStaticTool(registry, {

@@ -1,4 +1,4 @@
-import { PrincipalSchema, type Principal } from '@deepcrm/schemas'
+import type { Principal } from '@deepcrm/schemas'
 import { verifyRegistryAppKey, type AppRegistration, type AppRegistry } from './app-key.js'
 import { readInboundHeaders } from './headers.js'
 import { bindsInvocation, verifyNessieContext, type NessieContext } from './nessie-context.js'
@@ -87,9 +87,12 @@ async function authenticateSubject(
     if (expected.tool !== context.tool) return failure('subject_tool_mismatch')
     if (expected.argsSha256 !== context.argsSha256) return failure('invalid_context')
   }
+  if (!Number.isInteger(context.verifiesUntil) || context.verifiesUntil <= 0) {
+    return failure('invalid_context')
+  }
   return {
     ok: true,
-    principal: PrincipalSchema.parse({
+    principal: {
       kind: 'subject',
       app: appName,
       uoaOrgId: context.org,
@@ -100,7 +103,7 @@ async function authenticateSubject(
       argsSha256: context.argsSha256,
       requestId: context.requestId,
       replayUntil: context.verifiesUntil,
-    }),
+    },
   }
 }
 
@@ -113,7 +116,7 @@ async function authenticateDirect(
     if (delegation.product !== 'direct') return failure('caller_mismatch')
     return {
       ok: true,
-      principal: PrincipalSchema.parse({
+      principal: {
         kind: 'delegated',
         app: 'direct',
         uoaUserId: delegation.sub,
@@ -126,7 +129,7 @@ async function authenticateDirect(
         agentId: null,
         tokenVersion: delegation.tv ?? null,
         provenance: null,
-      }),
+      },
     }
   } catch {
     return failure('invalid_delegation')
@@ -193,7 +196,7 @@ export async function authenticate(
   try {
     return {
       ok: true,
-      principal: PrincipalSchema.parse({
+      principal: {
         kind: 'delegated',
         app: appName,
         uoaUserId: delegation.sub,
@@ -206,7 +209,7 @@ export async function authenticate(
         agentId: context.agentId,
         tokenVersion: delegation.tv ?? null,
         provenance: context.provenance,
-      }),
+      },
     }
   } catch {
     return failure('invalid_delegation')

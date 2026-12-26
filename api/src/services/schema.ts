@@ -457,5 +457,5 @@ export function inSchemaTransaction<T>(
   deps: AppDeps,
   operation: (tx: SchemaTx) => Promise<T>,
 ): Promise<T> {
-  return deps.db.$transaction((tx) => operation(tx))
+  return deps.db.$transaction((tx) => operation(tx), { timeout: 30_000 })
 }

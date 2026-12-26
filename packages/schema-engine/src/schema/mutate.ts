@@ -120,6 +120,7 @@ export async function ensureBackingRelation(
   tenant: TenantRef,
   attribute: AttributeInput,
   objectTypeId: string,
+  objectIdBySlug?: ReadonlyMap<string, string>,
 ): Promise<void> {
   if (attribute.type !== 'record_reference') return
   const config = configValue(attribute.config)
@@ -130,7 +131,10 @@ export async function ensureBackingRelation(
     throw schemaConflict('invalid_record_reference_config')
   }
   const targets = referenceConfig.objectTypes
-  const resolvedTargets = await Promise.all(targets.map((target: string) => object(tx, tenant, target)))
+  const resolvedTargets = await Promise.all(targets.map((target: string) => {
+    const cachedId = objectIdBySlug?.get(target)
+    return cachedId !== undefined ? Promise.resolve({ id: cachedId }) : object(tx, tenant, target)
+  }))
   const targetId = resolvedTargets.length === 1 ? (resolvedTargets[0]?.id ?? null) : null
   const slug = 'relationTypeSlug' in referenceConfig && typeof referenceConfig.relationTypeSlug === 'string' ? referenceConfig.relationTypeSlug : `${attribute.objectType}_${attribute.slug}`
   const expectedCardinality = attribute.is_multi ? 'many_to_many' : 'many_to_one'

@@ -76,7 +76,22 @@ export function inputRequired(
   }
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const proto = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}
+
 export function readMrtr(params: unknown): UnwrappedToolCall {
+  if (isPlainRecord(params) && params['inputResponses'] === undefined && params['requestState'] === undefined) {
+    const args = params['arguments']
+    if (args === undefined) {
+      return { arguments: {}, inputResponses: undefined, requestState: undefined }
+    }
+    if (isPlainRecord(args)) {
+      return { arguments: args, inputResponses: undefined, requestState: undefined }
+    }
+  }
   const parsed = ToolCallParams.safeParse(params)
   if (!parsed.success) {
     throw new ServiceError(ErrorCode.VALIDATION_FAILED, 'Multi round-trip input is invalid', {

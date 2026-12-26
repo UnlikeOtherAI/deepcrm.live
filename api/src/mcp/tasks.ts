@@ -1,4 +1,4 @@
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
+import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import {
   CancelTaskRequestSchema,
   ErrorCode as McpErrorCode,
@@ -42,6 +42,26 @@ function protocolError(error: unknown): never {
   throw new McpError(McpErrorCode.InternalError, 'Task request failed', {
     code: ErrorCode.INTERNAL,
   })
+}
+
+export async function handleTaskMethodDirect(
+  method: 'tasks/get' | 'tasks/cancel' | 'tasks/result' | 'tasks/update',
+  params: Record<string, unknown> | undefined,
+  ctx: ActorContext,
+  deps: AppDeps,
+): Promise<Record<string, unknown>> {
+  if (method === 'tasks/update') {
+    throw new McpError(McpErrorCode.MethodNotFound, 'Method not found')
+  }
+  const rawTaskId = params?.['taskId']
+  try {
+    if (method === 'tasks/get') return await getQueueTask(deps, ctx, taskId({ taskId: rawTaskId }))
+    if (method === 'tasks/cancel') return await cancelQueueTask(deps, ctx, taskId({ taskId: rawTaskId }))
+    const result = await getQueueTaskResult(deps, ctx, taskId({ taskId: rawTaskId }))
+    return ok(result, JSON.stringify(result))
+  } catch (error) {
+    return protocolError(error)
+  }
 }
 
 export function registerTaskMethods(server: McpServer, ctx: ActorContext, deps: AppDeps): void {

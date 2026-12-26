@@ -5,6 +5,7 @@ import Decimal from 'decimal.js'
 import { getAttributeType } from '../attribute-types/index.js'
 import { qualityFilterPredicate } from '../quality/report.js'
 import { canonicalJson, canonicalJsonValue, type JsonValue } from '../records/json.js'
+import { compiledAttributeValueSchema } from '../records/validate.js'
 import type { LoadedAttribute, LoadedObjectType, LoadedRelationType, LoadedSchema } from '../schema/load.js'
 import { attributeReadAccess, rowAccess, type QueryPolicyHints } from '../records/visibility.js'
 import type { QueryCursorState, QueryFilter, QueryInput, QueryOperator, QuerySort } from './types.js'
@@ -26,12 +27,17 @@ const nullOps = new Set<QueryOperator>(['is_null', 'is_not_null'])
 const manyOps = new Set<QueryOperator>(['in', 'not_in'])
 const ordered = new Set<QueryOperator>(['gt', 'gte', 'lt', 'lte', 'between'])
 const equality = new Set<QueryOperator>(['eq', 'neq', 'in', 'not_in'])
+const exactGinScalars = new Set<string>([
+  'text', 'email', 'phone', 'url', 'domain', 'registry_id', 'select', 'status', 'boolean', 'date',
+])
+const exactGinObjects = new Set<string>(['location', 'personal_name', 'actor_reference'])
+const MAX_GIN_IN_VALUES = 10
 
 function failure(detail: string): never {
   throw new ServiceError(ErrorCode.VALIDATION_FAILED, 'Invalid query filter', { detail })
 }
 function activeAttribute(schema: LoadedSchema, objectType: LoadedObjectType, slug: string): LoadedAttribute {
-  const value = objectType.attributes.find((candidate) => candidate.slug === slug)
+  const value = schema.attributesByObjectTypeId.get(objectType.id)?.get(slug)
   if (value === undefined) {
     if (schema.archivedAttributeSlugsByObjectTypeId.get(objectType.id)?.has(slug)) failure('archived_attribute')
     failure('unknown_attribute')
@@ -53,7 +59,7 @@ function parsed(attribute: LoadedAttribute, value: unknown): JsonValue {
       failure('invalid_value')
     }
   }
-  const result = getAttributeType(attribute.type).valueSchema(attribute.config).safeParse(value)
+  const result = compiledAttributeValueSchema(attribute).safeParse(value)
   if (!result.success) failure('invalid_value')
   return canonicalJsonValue(result.data)
 }
@@ -144,7 +150,7 @@ function textExpression(attribute: LoadedAttribute): Prisma.Sql {
   return valueExpression(attribute)
 }
 function parsedPersonalNameText(attribute: LoadedAttribute, value: unknown): string {
-  const result = getAttributeType(attribute.type).valueSchema(attribute.config).safeParse(value)
+  const result = compiledAttributeValueSchema(attribute).safeParse(value)
   if (!result.success || typeof result.data !== 'object' || result.data === null || Array.isArray(result.data)) {
     failure('invalid_value')
   }
@@ -209,6 +215,11 @@ function attributeFilter(
       ? parsedPersonalNameText(attribute, filter.value)
       : null
     if (attribute.isMulti) {
+      if (attribute.type !== 'personal_name' && op === 'contains' && value !== null) {
+        const containsDoc = jsonParam({ [attribute.slug]: [value] })
+        if (typeof value !== 'object') return Prisma.sql`r.data @> ${containsDoc}`
+        return Prisma.sql`(r.data @> ${containsDoc} AND EXISTS (SELECT 1 FROM jsonb_array_elements(${objectExpression(attribute)}) item WHERE item = ${jsonParam(value)}))`
+      }
       const text = personalText ?? value
       const condition = attribute.type === 'personal_name'
         ? Prisma.sql`item ->> 'full' ILIKE ${op === 'contains' ? `%${text}%` : `${text}%`}`
@@ -226,9 +237,18 @@ function attributeFilter(
   if (manyOps.has(op)) {
     if (!Array.isArray(filter.value) || filter.value.length === 0 || filter.value.length > 100) failure('array_arity')
     const object = attribute.isMulti || ['currency', 'location', 'personal_name', 'actor_reference'].includes(attribute.type)
+    const rawValues = filter.value.map((item) => stored(attribute, item))
+    if (
+      op === 'in'
+      && !attribute.isMulti
+      && exactGinScalars.has(attribute.type)
+      && rawValues.length <= MAX_GIN_IN_VALUES
+    ) {
+      const branches = rawValues.map((v) => Prisma.sql`r.data @> ${jsonParam({ [attribute.slug]: v })}`)
+      return Prisma.sql`(${Prisma.join(branches, ' OR ')})`
+    }
     const expression = object ? objectExpression(attribute) : valueExpression(attribute)
-    const values = filter.value.map((item) => stored(attribute, item))
-      .map((value) => object ? jsonParam(value) : scalarValue(attribute, value))
+    const values = rawValues.map((value) => object ? jsonParam(value) : scalarValue(attribute, value))
     return op === 'in' ? Prisma.sql`${expression} IN (${Prisma.join(values)})` : Prisma.sql`${expression} NOT IN (${Prisma.join(values)})`
   }
   if (op === 'between') {
@@ -239,6 +259,14 @@ function attributeFilter(
     return Prisma.sql`${valueExpression(attribute)} BETWEEN ${orderedValue(attribute, low)} AND ${orderedValue(attribute, high)}`
   }
   const value = stored(attribute, filter.value)
+  if (op === 'eq' && !attribute.isMulti) {
+    if (exactGinScalars.has(attribute.type)) {
+      return Prisma.sql`r.data @> ${jsonParam({ [attribute.slug]: value })}`
+    }
+    if (exactGinObjects.has(attribute.type)) {
+      return Prisma.sql`(r.data @> ${jsonParam({ [attribute.slug]: value })} AND ${objectExpression(attribute)} = ${jsonParam(value)})`
+    }
+  }
   const object = !ordered.has(op)
     && (attribute.isMulti || ['currency', 'location', 'personal_name', 'actor_reference'].includes(attribute.type))
   const parameter = object ? jsonParam(value) : scalarValue(attribute, value)
@@ -321,7 +349,10 @@ function filters(
   schema: LoadedSchema, objectType: LoadedObjectType, filter: QueryFilter,
   ctx: ActorContext, depth = 1,
 ): Prisma.Sql {
-  if (depth > 8 || nodeCount(filter) > 100 || Buffer.byteLength(canonicalJson(filter), 'utf8') > 16_384) failure('filter_limit')
+  if (depth > 8) failure('filter_limit')
+  if (depth === 1 && (nodeCount(filter) > 100 || Buffer.byteLength(canonicalJson(filter), 'utf8') > 16_384)) {
+    failure('filter_limit')
+  }
   if ('and' in filter) return filter.and.length === 0 ? failure('empty_logical') : Prisma.sql`(${Prisma.join(filter.and.map((item) => filters(schema, objectType, item, ctx, depth + 1)), ' AND ')})`
   if ('or' in filter) return filter.or.length === 0 ? failure('empty_logical') : Prisma.sql`(${Prisma.join(filter.or.map((item) => filters(schema, objectType, item, ctx, depth + 1)), ' OR ')})`
   if ('not' in filter) return Prisma.sql`NOT (${filters(schema, objectType, filter.not, ctx, depth + 1)})`
@@ -454,6 +485,12 @@ export function compileQuery(
     ...(input.policyHints === undefined ? {} : { policyHints: input.policyHints }),
     attributes: keys.flatMap((key) => key.attribute === undefined ? [] : [key.attribute]),
   })
-  const fields = Prisma.sql`r.id, r.object_type_id AS "objectTypeId", r.data, r.display_name AS "displayName", r.owner_type AS "ownerType", r.owner_id AS "ownerId", r.visibility, r.created_on_behalf_of AS "createdOnBehalfOf", r.origin, r.version, r.last_activity_at AS "lastActivityAt", r.created_at AS "createdAt", r.updated_at AS "updatedAt", r.deleted_at AS "deletedAt"`
+  const projected = input.projectAttributes
+  const dataSelect = projected === undefined
+    ? Prisma.sql`r.data`
+    : projected.length === 0
+      ? Prisma.sql`'{}'::jsonb AS data`
+      : Prisma.sql`COALESCE((SELECT jsonb_object_agg(k, r.data -> k) FROM unnest(${[...projected]}::text[]) AS k WHERE r.data ? k), '{}'::jsonb) AS data`
+  const fields = Prisma.sql`r.id, r.object_type_id AS "objectTypeId", ${dataSelect}, r.display_name AS "displayName", r.owner_type AS "ownerType", r.owner_id AS "ownerId", r.visibility, r.created_on_behalf_of AS "createdOnBehalfOf", r.origin, r.version, r.last_activity_at AS "lastActivityAt", r.created_at AS "createdAt", r.updated_at AS "updatedAt", r.deleted_at AS "deletedAt"`
   return { sql: Prisma.sql`SELECT ${fields}, ${cursorSelect(keys)} FROM records r WHERE ${base}${afterPredicate(keys, input.after)} ORDER BY ${order(keys)} LIMIT ${limit + 1}`, countSql: Prisma.sql`SELECT count(*)::int AS total FROM records r WHERE ${base}` }
 }

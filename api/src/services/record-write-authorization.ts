@@ -39,6 +39,32 @@ export async function writeRecordDeniedAudit(
   }))
 }
 
+export class DeferredRecordPolicyError extends Error {
+  constructor(readonly causeError: ServiceError) {
+    super(causeError.message)
+  }
+}
+
+export function assertDeferredRecordWrite(
+  evaluator: PolicyEvaluator,
+  requests: readonly PolicyRequest[],
+): void {
+  const checked = requests.map((request) => ({
+    request,
+    decision: evaluator.evaluate(request),
+  }))
+  const hardDenied = checked.find(({ decision }) => !decision.allowed && !decision.requiresApproval)
+  const rejected = hardDenied ?? checked.find(({ decision }) => (
+    !decision.allowed || decision.requiresApproval
+  ))
+  if (rejected === undefined) return
+  throw new DeferredRecordPolicyError(new ServiceError(
+    rejected.decision.requiresApproval ? ErrorCode.APPROVAL_REQUIRED : ErrorCode.POLICY_DENIED,
+    'Record operation is not permitted',
+    { resource: rejected.request.resourceType, action: rejected.request.action },
+  ))
+}
+
 export async function authorizeRecordWrite(
   deps: AppDeps, ctx: ActorContext, descriptor: RecordAuditDescriptor,
   requests: readonly PolicyRequest[],

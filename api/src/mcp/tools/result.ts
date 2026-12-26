@@ -51,11 +51,27 @@ function nextHint(code: ErrorCodeValue): 'retry_with_approval' | 'fetch_and_retr
   }
 }
 
+const PREENCODED_STRUCTURED_JSON = new WeakMap<CallToolResult, string>()
+
 export function ok<T extends Record<string, unknown>>(structured: T, summary: string): CallToolResult {
   return {
     content: [{ type: 'text', text: summary }],
     structuredContent: structured,
   }
+}
+
+export function okJson<T extends Record<string, unknown>>(structured: T): CallToolResult {
+  const text = JSON.stringify(structured)
+  const result: CallToolResult = {
+    content: [{ type: 'text', text }],
+    structuredContent: structured,
+  }
+  PREENCODED_STRUCTURED_JSON.set(result, text)
+  return result
+}
+
+export function preencodedStructuredJson(result: CallToolResult): string | undefined {
+  return PREENCODED_STRUCTURED_JSON.get(result)
 }
 
 export function taskCreated(

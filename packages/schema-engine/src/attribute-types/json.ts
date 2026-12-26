@@ -1,4 +1,5 @@
-import Ajv2020 from 'ajv/dist/2020.js'
+import { createRequire } from 'node:module'
+import type Ajv2020Type from 'ajv/dist/2020.js'
 import type { ValidateFunction } from 'ajv'
 import { z } from 'zod'
 
@@ -8,12 +9,38 @@ import { type AttributeTypeDef, type ExampleValue } from './types.js'
 
 type JsonPrimitive = boolean | number | string | null
 type JsonValue = JsonPrimitive | JsonValue[] | { [key: string]: JsonValue }
+type Ajv2020Constructor = typeof Ajv2020Type
 
 const MAX_JSON_BYTES = 65_536
 const MAX_JSON_DEPTH = 100
 const MAX_VALIDATORS = 100
 const validators = new Map<string, ValidateFunction>()
 let compilationCount = 0
+let sharedAjv: Ajv2020Type | undefined
+const require = createRequire(import.meta.url)
+
+function loadAjv2020Constructor(): Ajv2020Constructor {
+  const loaded: unknown = require('ajv/dist/2020.js')
+  if (typeof loaded === 'function') return loaded as Ajv2020Constructor
+  if (typeof loaded === 'object' && loaded !== null && 'default' in loaded) {
+    const def = (loaded as { default: unknown }).default
+    if (typeof def === 'function') return def as Ajv2020Constructor
+  }
+  throw new Error('Failed to load Ajv2020 constructor')
+}
+
+function getSharedAjv(): Ajv2020Type {
+  if (sharedAjv === undefined) {
+    const Ajv2020Ctor = loadAjv2020Constructor()
+    sharedAjv = new Ajv2020Ctor({
+      allErrors: true,
+      strict: true,
+      loadSchema: undefined,
+      addUsedSchema: false,
+    }).addFormat('date', (value: string) => GregorianDateSchema.safeParse(value).success)
+  }
+  return sharedAjv
+}
 
 type Inspection = { value: JsonValue; canonical: string } | { reason: string }
 
@@ -126,11 +153,6 @@ function schemaHasExternalReference(schema: JsonValue): boolean {
   return false
 }
 
-function createAjv(): Ajv2020 {
-  return new Ajv2020({ allErrors: true, strict: true, loadSchema: undefined })
-    .addFormat('date', (value: string) => GregorianDateSchema.safeParse(value).success)
-}
-
 function compiledValidator(canonical: string): ValidateFunction {
   const cached = validators.get(canonical)
   if (cached !== undefined) {
@@ -138,8 +160,17 @@ function compiledValidator(canonical: string): ValidateFunction {
     validators.set(canonical, cached)
     return cached
   }
-  const clonedSchema = JSON.parse(canonical)
-  const validator = createAjv().compile(clonedSchema)
+  const clonedSchema: unknown = JSON.parse(canonical)
+  if (typeof clonedSchema !== 'object' || clonedSchema === null || Array.isArray(clonedSchema)) {
+    throw new Error('JSON Schema must be an object')
+  }
+  const ajv = getSharedAjv()
+  let validator: ValidateFunction
+  try {
+    validator = ajv.compile(clonedSchema)
+  } finally {
+    ajv.removeSchema(clonedSchema)
+  }
   compilationCount += 1
   validators.set(canonical, validator)
   if (validators.size > MAX_VALIDATORS) {

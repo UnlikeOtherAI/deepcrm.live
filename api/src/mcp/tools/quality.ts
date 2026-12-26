@@ -8,7 +8,7 @@ import { mergeRecords, unmergeRecords } from '../../services/merge.js'
 import { dataQualityReport } from '../../services/quality.js'
 import { withStaticApproval } from './approval.js'
 import { defineStaticTool, type StaticToolRegistry } from './register.js'
-import { ok } from './result.js'
+import { okJson } from './result.js'
 
 export function registerQualityTools(registry: StaticToolRegistry): void {
   defineStaticTool(registry, {
@@ -20,7 +20,7 @@ export function registerQualityTools(registry: StaticToolRegistry): void {
         ...(args.object_type === undefined ? {} : { objectType: args.object_type }),
         staleDays: args.stale_days,
       })
-      return ok(result, JSON.stringify(result))
+      return okJson(result)
     },
   })
   defineStaticTool(registry, {
@@ -39,7 +39,7 @@ export function registerQualityTools(registry: StaticToolRegistry): void {
         ...(args.field_choices === undefined ? {} : { fieldChoices: args.field_choices }),
         reason: args.reason,
       }, approval)
-      return ok(result, JSON.stringify(result))
+      return okJson(result)
     }),
   })
   defineStaticTool(registry, {
@@ -51,7 +51,7 @@ export function registerQualityTools(registry: StaticToolRegistry): void {
         mergeChangeId: args.merge_change_id,
         reason: args.reason,
       })
-      return ok(result, JSON.stringify(result))
+      return okJson(result)
     },
   })
 }

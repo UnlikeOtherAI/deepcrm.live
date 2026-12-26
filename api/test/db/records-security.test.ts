@@ -426,7 +426,7 @@ describe('record service security boundaries', () => {
       'create reason', 'create reason', 'create reason', 'update reason',
       'assert reason', 'delete reason', 'restore reason',
     ])
-    expect(jobs).toHaveLength(10)
+    expect(jobs).toHaveLength(5)
     await expect.poll(async () => {
       const replays = await db.idempotencyReplay.findMany({
         where: { ...where, key: { in: expectedReplayKeys } },

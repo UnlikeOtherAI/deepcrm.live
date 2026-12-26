@@ -25,7 +25,7 @@ import {
 import { deleteWebhook, listWebhooks, setWebhook } from '../../services/webhooks.js'
 import { withStaticApproval } from './approval.js'
 import { defineStaticTool, type StaticToolRegistry } from './register.js'
-import { ok, taskCreated } from './result.js'
+import { ok, okJson, taskCreated } from './result.js'
 
 export function registerIoTools(registry: StaticToolRegistry): void {
   defineStaticTool(registry, {
@@ -61,7 +61,7 @@ export function registerIoTools(registry: StaticToolRegistry): void {
         kinds: args.kinds,
         limit: args.limit,
       })
-      return ok(result, JSON.stringify(result))
+      return okJson(result)
     },
   })
   defineStaticTool(registry, {
@@ -134,7 +134,7 @@ export function registerIoTools(registry: StaticToolRegistry): void {
         active: args.active,
         rotateSecret: args.rotate_secret,
       }, approval)
-      return ok(result, JSON.stringify(result))
+      return okJson(result)
     }),
   })
   defineStaticTool(registry, {
@@ -143,7 +143,7 @@ export function registerIoTools(registry: StaticToolRegistry): void {
     input: CrmWebhookList.in.shape,
     handler: async (_args, _mrtr, _extra, { deps, ctx }) => {
       const result = await listWebhooks(deps, ctx)
-      return ok(result, JSON.stringify(result))
+      return okJson(result)
     },
   })
   defineStaticTool(registry, {
@@ -156,7 +156,7 @@ export function registerIoTools(registry: StaticToolRegistry): void {
       message: () => 'Approve webhook deletion? Requires an owner.',
     }, async (args, _mrtr, { deps, ctx }, approval) => {
       const result = await deleteWebhook(deps, ctx, args.id, approval)
-      return ok(result, JSON.stringify(result))
+      return okJson(result)
     }),
   })
 }

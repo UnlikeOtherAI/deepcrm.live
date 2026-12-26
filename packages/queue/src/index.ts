@@ -101,14 +101,43 @@ export async function claimNext(
   types: string[],
 ): Promise<QueueJob | null> {
   if (types.length === 0) return null
-  const claimed = await db.$queryRaw<Array<{ id: string }>>`
-    UPDATE queue_jobs SET status = 'running', locked_at = now(), locked_by = ${workerId}, attempts = attempts + 1
-    WHERE id = (SELECT id FROM queue_jobs WHERE ((status = 'queued' AND visible_at <= now()) OR (status = 'running' AND locked_at < now() - interval '10 minutes')) AND type = ANY(${types}) ORDER BY priority DESC, created_at FOR UPDATE SKIP LOCKED LIMIT 1)
-    RETURNING id
+  const claimed = await db.$queryRaw<QueueJob[]>`
+    UPDATE queue_jobs
+    SET status = 'running', locked_at = now(), locked_by = ${workerId}, attempts = attempts + 1
+    WHERE id = (
+      SELECT id
+      FROM queue_jobs
+      WHERE type = ANY(${types})
+        AND (
+          (status = 'queued' AND visible_at <= now())
+          OR (status = 'running' AND locked_at < now() - interval '10 minutes')
+        )
+      ORDER BY priority DESC, created_at ASC, id ASC
+      FOR UPDATE SKIP LOCKED
+      LIMIT 1
+    )
+    RETURNING
+      id,
+      organization_id AS "organizationId",
+      team_id AS "teamId",
+      type,
+      priority,
+      payload,
+      idempotency_key AS "idempotencyKey",
+      status::text AS status,
+      attempts,
+      max_attempts AS "maxAttempts",
+      visible_at AS "visibleAt",
+      locked_at AS "lockedAt",
+      locked_by AS "lockedBy",
+      last_error AS "lastError",
+      result,
+      progress,
+      export_downloaded_at AS "exportDownloadedAt",
+      created_at AS "createdAt",
+      updated_at AS "updatedAt"
   `
-  const id = claimed[0]?.id
-  if (id === undefined) return null
-  return db.queueJob.findUnique({ where: { id } })
+  return claimed[0] ?? null
 }
 
 export async function complete(

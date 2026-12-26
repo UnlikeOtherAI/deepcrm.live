@@ -9,10 +9,10 @@ import {
 import { listRecordLinks } from '../../services/link-read.js'
 import { linkRecords, unlinkRecords } from '../../services/links.js'
 import { defineStaticTool, type StaticToolRegistry } from './register.js'
-import { ok } from './result.js'
+import { okJson } from './result.js'
 
 function jsonResult(value: Record<string, unknown>) {
-  return ok(value, JSON.stringify(value))
+  return okJson(value)
 }
 
 export function registerLinkTools(registry: StaticToolRegistry): void {

@@ -2,10 +2,10 @@ import { CrmContactPointSet, CrmContactPointsGet } from '@deepcrm/schemas'
 
 import { getContactPoints, setContactPoint } from '../../services/contact-points.js'
 import { defineStaticTool, type StaticToolRegistry } from './register.js'
-import { ok } from './result.js'
+import { okJson } from './result.js'
 
 function jsonResult(value: Record<string, unknown>) {
-  return ok(value, JSON.stringify(value))
+  return okJson(value)
 }
 
 export function registerContactPointTools(registry: StaticToolRegistry): void {

@@ -12,6 +12,7 @@ export type ListLinksInput = {
   direction?: LinkDirection
   includeHistory?: boolean
   includeDeletedRecord?: boolean
+  skipAnchorCheck?: boolean
 }
 export type LinkOut = {
   id: string
@@ -70,7 +71,9 @@ export async function listLinks(
   schema: LoadedSchema,
   input: ListLinksInput,
 ): Promise<readonly ListedLink[]> {
-  const anchorId = await anchor(tx, ctx, input.recordId, input.includeDeletedRecord === true)
+  const anchorId = input.skipAnchorCheck === true
+    ? input.recordId
+    : await anchor(tx, ctx, input.recordId, input.includeDeletedRecord === true)
   const direction = input.direction ?? 'both'
   const relationId = relationTypeId(schema, input.relationType)
   const links = await tx.recordLink.findMany({
@@ -86,21 +89,27 @@ export async function listLinks(
       id: true, relationTypeId: true, fromRecordId: true, toRecordId: true, data: true,
       label: true, position: true, activeFrom: true, activeUntil: true,
       createdByType: true, createdById: true, createdAt: true,
-      relationType: { select: { slug: true } },
     },
     orderBy: [{ activeFrom: 'desc' }, { id: 'desc' }],
   })
-  return links.map((link) => ({
-    link: {
-      id: link.id,
-      relationTypeId: link.relationTypeId,
-      relationType: link.relationType.slug,
-      fromRecordId: link.fromRecordId,
-      toRecordId: link.toRecordId,
-      data: canonicalJsonValue(link.data), label: link.label, position: link.position,
-      activeFrom: link.activeFrom, activeUntil: link.activeUntil,
-      createdByType: link.createdByType, createdById: link.createdById, createdAt: link.createdAt,
-    },
-    relatedRecordId: link.fromRecordId === anchorId ? link.toRecordId : link.fromRecordId,
-  }))
+  return links.map((link) => {
+    const relationSlug = schema.allRelationTypesById.get(link.relationTypeId)?.slug
+      ?? schema.relationTypesById.get(link.relationTypeId)?.slug
+    if (relationSlug === undefined) {
+      throw new ServiceError(ErrorCode.SCHEMA_CONFLICT, 'Relation type is not loaded in schema')
+    }
+    return {
+      link: {
+        id: link.id,
+        relationTypeId: link.relationTypeId,
+        relationType: relationSlug,
+        fromRecordId: link.fromRecordId,
+        toRecordId: link.toRecordId,
+        data: canonicalJsonValue(link.data), label: link.label, position: link.position,
+        activeFrom: link.activeFrom, activeUntil: link.activeUntil,
+        createdByType: link.createdByType, createdById: link.createdById, createdAt: link.createdAt,
+      },
+      relatedRecordId: link.fromRecordId === anchorId ? link.toRecordId : link.fromRecordId,
+    }
+  })
 }

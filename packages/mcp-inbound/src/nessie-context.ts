@@ -1,35 +1,73 @@
-import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from 'jose'
-import { z } from 'zod'
+import { createRemoteJWKSet, jwtVerify, type JWTPayload, type JWTVerifyGetKey } from 'jose'
 
 const CLOCK_TOLERANCE_SECONDS = 30
 const MAX_TOKEN_TTL_SECONDS = 300
+const SHA256_HEX_REGEX = /^[a-fA-F0-9]{64}$/
 const remoteJwksByUrl = new Map<string, JWTVerifyGetKey>()
-const Sha256Hex = z.string().regex(/^[a-fA-F0-9]{64}$/).transform((value) => value.toLowerCase())
 
-const ContextClaimsSchema = z.object({
-  iss: z.string().min(1),
-  aud: z.string().min(1),
-  sub: z.string().min(1).optional(),
-  iat: z.number().int(),
-  exp: z.number().int(),
-  actor: z.enum(['agent', 'human', 'subject']).optional(),
-  agentId: z.string().min(1).optional(),
-  runId: z.string().min(1).optional(),
-  toolCallId: z.string().min(1).optional(),
-  requestId: z.string().min(1),
-  delegation_jti: z.string().min(1).optional(),
-  tool: z.string().min(1).optional(),
-  args_sha256: Sha256Hex.optional(),
-}).passthrough()
+type ContextClaims = {
+  iss: string
+  aud: string
+  sub?: string
+  iat: number
+  exp: number
+  actor?: 'agent' | 'human' | 'subject'
+  agentId?: string
+  runId?: string
+  toolCallId?: string
+  requestId: string
+  delegation_jti?: string
+  tool?: string
+  args_sha256?: string
+  org?: unknown
+  team?: unknown
+}
 
-// A subject attestation stands alone: no delegation and no person, so the
-// workspace and the exact invocation are named by the app itself.
-const SubjectClaimsSchema = z.object({
-  org: z.string().min(1),
-  team: z.string().min(1),
-  tool: z.string().min(1),
-  args_sha256: Sha256Hex,
-}).passthrough()
+function nonEmptyString(value: unknown, field: string): string {
+  if (typeof value !== 'string' || value.length === 0) throw new Error(`Invalid context claim: ${field}`)
+  return value
+}
+
+function optionalNonEmptyString(value: unknown, field: string): string | undefined {
+  if (value === undefined) return undefined
+  return nonEmptyString(value, field)
+}
+
+function integerClaim(value: unknown, field: string): number {
+  if (typeof value !== 'number' || !Number.isInteger(value)) throw new Error(`Invalid context claim: ${field}`)
+  return value
+}
+
+function sha256Hex(value: unknown, field: string): string {
+  if (typeof value !== 'string' || !SHA256_HEX_REGEX.test(value)) throw new Error(`Invalid context claim: ${field}`)
+  return value.toLowerCase()
+}
+
+function parseContextClaims(payload: JWTPayload): ContextClaims {
+  const raw = payload as Record<string, unknown>
+  const actor = raw['actor']
+  if (actor !== undefined && actor !== 'agent' && actor !== 'human' && actor !== 'subject') {
+    throw new Error('Invalid context claim: actor')
+  }
+  const argsSha = raw['args_sha256']
+  return {
+    iss: nonEmptyString(raw['iss'], 'iss'),
+    aud: nonEmptyString(raw['aud'], 'aud'),
+    sub: optionalNonEmptyString(raw['sub'], 'sub'),
+    iat: integerClaim(raw['iat'], 'iat'),
+    exp: integerClaim(raw['exp'], 'exp'),
+    actor,
+    agentId: optionalNonEmptyString(raw['agentId'], 'agentId'),
+    runId: optionalNonEmptyString(raw['runId'], 'runId'),
+    toolCallId: optionalNonEmptyString(raw['toolCallId'], 'toolCallId'),
+    requestId: nonEmptyString(raw['requestId'], 'requestId'),
+    delegation_jti: optionalNonEmptyString(raw['delegation_jti'], 'delegation_jti'),
+    tool: optionalNonEmptyString(raw['tool'], 'tool'),
+    args_sha256: argsSha === undefined ? undefined : sha256Hex(argsSha, 'args_sha256'),
+    org: raw['org'],
+    team: raw['team'],
+  }
+}
 
 /** What a delegated context commits to: the delegation it rides on and the call it names. */
 export type ContextBinding = {
@@ -89,28 +127,25 @@ export type NessieContextOptions = {
 function resolveJwks(options: NessieContextOptions): JWTVerifyGetKey {
   if (options.jwks !== undefined) return options.jwks
   if (options.jwksUrl === undefined) throw new Error('A context JWKS resolver or URL is required')
-  const url = new URL(options.jwksUrl).href
+  const url = options.jwksUrl instanceof URL ? options.jwksUrl.href : new URL(options.jwksUrl).href
   const existing = remoteJwksByUrl.get(url)
   if (existing !== undefined) return existing
-  const created = createRemoteJWKSet(new URL(url))
+  const created = createRemoteJWKSet(options.jwksUrl instanceof URL ? options.jwksUrl : new URL(url))
   remoteJwksByUrl.set(url, created)
   return created
 }
-
-type ContextClaims = z.infer<typeof ContextClaimsSchema>
 
 function subjectContext(claims: ContextClaims): SubjectContext {
   if (
     claims.sub !== undefined || claims.delegation_jti !== undefined
     || claims.agentId !== undefined || claims.runId !== undefined || claims.toolCallId !== undefined
   ) throw new Error('A subject context names no person, delegation, agent or run')
-  const subject = SubjectClaimsSchema.parse(claims)
   return {
     kind: 'subject',
-    org: subject.org,
-    team: subject.team,
-    tool: subject.tool,
-    argsSha256: subject.args_sha256,
+    org: nonEmptyString(claims.org, 'org'),
+    team: nonEmptyString(claims.team, 'team'),
+    tool: nonEmptyString(claims.tool, 'tool'),
+    argsSha256: sha256Hex(claims.args_sha256, 'args_sha256'),
     requestId: claims.requestId,
     verifiesUntil: (claims.exp + CLOCK_TOLERANCE_SECONDS) * 1000,
   }
@@ -156,7 +191,7 @@ export async function verifyNessieContext(
     currentDate: options.now,
     clockTolerance: CLOCK_TOLERANCE_SECONDS,
   })
-  const claims = ContextClaimsSchema.parse(verified.payload)
+  const claims = parseContextClaims(verified.payload)
   if (claims.exp <= claims.iat || claims.exp - claims.iat > MAX_TOKEN_TTL_SECONDS) {
     throw new Error('Context lifetime exceeds 300 seconds')
   }

@@ -1,8 +1,20 @@
+import { createRequire } from 'node:module'
 import { domainToASCII } from 'node:url'
-import { getDomain } from 'tldts'
 import { z } from 'zod'
 
 import { equalityFilterOps, type AttributeTypeDef } from './types.js'
+
+type GetDomainFn = typeof import('tldts').getDomain
+let cachedGetDomain: GetDomainFn | undefined
+const localRequire = createRequire(import.meta.url)
+
+function resolveDomain(hostname: string): string | null {
+  if (cachedGetDomain === undefined) {
+    const mod = localRequire('tldts') as { getDomain: GetDomainFn }
+    cachedGetDomain = mod.getDomain
+  }
+  return cachedGetDomain(hostname, { allowPrivateDomains: true })
+}
 
 const configSchema = z.object({}).strict()
 
@@ -31,7 +43,7 @@ function hostnameFor(value: string): string {
 }
 
 function canonicalDomain(value: string): string {
-  const domain = getDomain(hostnameFor(value), { allowPrivateDomains: true })
+  const domain = resolveDomain(hostnameFor(value))
   if (domain === null) throw new Error('must contain a registrable domain')
   return domain.toLowerCase()
 }

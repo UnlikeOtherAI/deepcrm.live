@@ -8,6 +8,9 @@ type LoadedAttribute = LoadedObjectType['attributes'][number]
 export type RedactionMatrix = {
   teamId: string
   deniedByRecordId: ReadonlyMap<string, ReadonlySet<string>>
+  requestedAttributes?: readonly string[]
+  selectedByObjectTypeId?: ReadonlyMap<string, readonly LoadedAttribute[]>
+  objectSlugByObjectTypeId?: ReadonlyMap<string, string>
 }
 
 export type RecordOut = {
@@ -88,13 +91,16 @@ export function buildRedactionMatrix(
 
   const hasRecordRule = evaluator.hasRecordScopedRule('attribute', 'view')
   const selectedByObjectType = new Map<string, readonly LoadedAttribute[]>()
+  const objectSlugByObjectTypeId = new Map<string, string>()
   const sharedDeniedByObjectType = hasRecordRule ? undefined : new Map<string, ReadonlySet<string>>()
 
   for (const record of records) {
     let selected = selectedByObjectType.get(record.objectTypeId)
     if (selected === undefined) {
-      selected = selectedAttributes(objectType(schema, record), requestedAttributes)
+      const resolvedObjectType = objectType(schema, record)
+      selected = selectedAttributes(resolvedObjectType, requestedAttributes)
       selectedByObjectType.set(record.objectTypeId, selected)
+      objectSlugByObjectTypeId.set(record.objectTypeId, resolvedObjectType.slug)
     }
     if (sharedDeniedByObjectType !== undefined) {
       let denied = sharedDeniedByObjectType.get(record.objectTypeId)
@@ -132,7 +138,13 @@ export function buildRedactionMatrix(
     }
     deniedByRecordId.set(record.id, denied)
   }
-  return { teamId: ctx.tenant.teamId, deniedByRecordId }
+  return {
+    teamId: ctx.tenant.teamId,
+    deniedByRecordId,
+    requestedAttributes,
+    selectedByObjectTypeId: selectedByObjectType,
+    objectSlugByObjectTypeId,
+  }
 }
 
 function owner(record: QueryRecord): RecordOut['owner'] {
@@ -150,7 +162,12 @@ export function redactForActor(
   if (matrix.teamId !== ctx.tenant.teamId) {
     throw new ServiceError(ErrorCode.TENANT_MISMATCH, 'Redaction matrix does not match tenant')
   }
-  const selected = selectedAttributes(objectType(schema, record), requestedAttributes)
+  const useCachedSelection = matrix.requestedAttributes === requestedAttributes
+  let resolvedObjectType: LoadedObjectType | undefined
+  const selected = (useCachedSelection ? matrix.selectedByObjectTypeId?.get(record.objectTypeId) : undefined)
+    ?? selectedAttributes((resolvedObjectType = objectType(schema, record)), requestedAttributes)
+  const objectSlug = matrix.objectSlugByObjectTypeId?.get(record.objectTypeId)
+    ?? (resolvedObjectType ?? objectType(schema, record)).slug
   const denied = matrix.deniedByRecordId.get(record.id)
   if (denied === undefined) {
     throw new ServiceError(ErrorCode.INTERNAL, 'Redaction matrix does not contain record')
@@ -167,7 +184,7 @@ export function redactForActor(
   }
   return {
     id: record.id,
-    object_type: objectType(schema, record).slug,
+    object_type: objectSlug,
     display_name: record.displayName,
     version: record.version,
     data,

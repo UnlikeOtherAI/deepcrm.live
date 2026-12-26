@@ -1,4 +1,4 @@
-import { writeAudit, type TenantRef } from '@deepcrm/db'
+import { writeAudit, type Db, type TenantRef } from '@deepcrm/db'
 import { enqueue } from '@deepcrm/queue'
 import { applyTemplateBatch, type TemplateAdded, type WriteGuardPolicy } from '@deepcrm/schema-engine'
 import {
@@ -6,11 +6,12 @@ import {
 } from '@deepcrm/schemas'
 import type { AppDeps } from '../deps.js'
 import { seedDefaultPolicies } from './policy.js'
-import { TokenVersionRegressionError } from './principals.js'
+import { enforceTokenVersion, TokenVersionRegressionError } from './principals.js'
 
 const CACHE_TTL_MS = 60_000
 const CACHE_LIMIT = 1_000
 const LAST_SEEN_REFRESH_WINDOW_MS = 15_000
+const LIVENESS_CACHE_LIMIT = 4_096
 const PROVISIONING_ACTOR_ID = 'provisioning'
 const TENANT_REPARENT_JOB = 'tenant.reparent'
 
@@ -25,10 +26,41 @@ export type TenantResolution = {
   teamId: string
   schemaVersion: number
   policyVersion: number
+  policyRevision?: string
+  activeWebhookCount?: number
   writeGuard?: WriteGuardPolicy
 }
 
 const tenantCache = new Map<string, CachedTenantIds>()
+const lastSeenRecordedAtByDb = new WeakMap<Db, Map<string, number>>()
+const webhookResumeBucketByDb = new WeakMap<Db, Map<string, number>>()
+
+function getBoundedDbMap(store: WeakMap<Db, Map<string, number>>, db: Db): Map<string, number> {
+  let map = store.get(db)
+  if (map === undefined) {
+    map = new Map()
+    store.set(db, map)
+  }
+  return map
+}
+
+function setBoundedEntry(map: Map<string, number>, key: string, value: number): void {
+  map.delete(key)
+  map.set(key, value)
+  if (map.size > LIVENESS_CACHE_LIMIT) {
+    const oldest = map.keys().next().value
+    if (oldest !== undefined) map.delete(oldest)
+  }
+}
+
+export function markPrincipalSeenLocally(
+  db: Db,
+  teamId: string,
+  uoaUserId: string,
+  nowMs: number,
+): void {
+  setBoundedEntry(getBoundedDbMap(lastSeenRecordedAtByDb, db), `${teamId}:${uoaUserId}`, nowMs)
+}
 
 function cacheKey(principal: Principal): string {
   return `${principal.uoaOrgId}:${principal.uoaTeamId}`
@@ -140,11 +172,67 @@ export async function resolveTenant(
   return provisionTenant(deps, principal, requestId, key)
 }
 
+async function writePrincipalLastSeen(
+  db: Db,
+  teamId: string,
+  uoaUserId: string,
+  now: Date,
+): Promise<void> {
+  await db.$executeRaw`
+    INSERT INTO principal_last_seen (team_id, uoa_user_id, last_seen_at)
+    VALUES (${teamId}::uuid, ${uoaUserId}, ${now})
+    ON CONFLICT (team_id, uoa_user_id) DO UPDATE
+      SET last_seen_at = EXCLUDED.last_seen_at
+      WHERE principal_last_seen.last_seen_at < EXCLUDED.last_seen_at
+  `
+  markPrincipalSeenLocally(db, teamId, uoaUserId, now.getTime())
+}
+
+async function enqueueWebhookResumeIfSubscribed(
+  db: Db,
+  organizationId: string,
+  teamId: string,
+  uoaUserId: string,
+  bucket: number,
+): Promise<void> {
+  const idempotencyKey = `deliver-resume:${teamId}:${uoaUserId}:${bucket}`
+  const visibleAt = new Date(0)
+  await db.$executeRaw`
+    INSERT INTO queue_jobs (
+      id, organization_id, team_id, type, priority, payload,
+      idempotency_key, max_attempts, visible_at, created_at, updated_at
+    )
+    SELECT
+      gen_random_uuid(),
+      ${organizationId}::uuid,
+      ${teamId}::uuid,
+      'change.deliver',
+      100,
+      jsonb_build_object('organizationId', ${organizationId}::text, 'teamId', ${teamId}::text),
+      ${idempotencyKey},
+      6,
+      ${visibleAt},
+      CURRENT_TIMESTAMP,
+      CURRENT_TIMESTAMP
+    WHERE EXISTS (
+      SELECT 1 FROM webhooks w
+      WHERE w.organization_id = ${organizationId}::uuid
+        AND w.team_id = ${teamId}::uuid
+        AND w.active = true
+        AND w.subscribing_uoa_user_id = ${uoaUserId}
+    )
+    ON CONFLICT (idempotency_key) DO NOTHING
+  `
+  setBoundedEntry(getBoundedDbMap(webhookResumeBucketByDb, db), `${teamId}:${uoaUserId}`, bucket)
+}
+
 /**
- * Hot-path tenant resolution for a cached delegated principal: verifies the
- * team still exists, reads live schema/policy versions, updates liveness, and
- * resumes active webhook delivery in a single SQL statement. Returns null on
- * cache miss so the caller can run the first-contact / provisioning path.
+ * Hot-path tenant resolution for a cached delegated principal: runs a pure
+ * read-only 1-row PK lookup on `teams` (plus PK `LEFT JOIN principal_token_versions`
+ * when `tokenVersion !== null`) on steady-state traffic — 0 WAL, 0 XID, 0 write
+ * CTEs. Writes `principal_last_seen` at most once per 15s window per principal,
+ * upserts `principal_token_versions` only when a higher version arrives, and
+ * probes `webhooks` only when `teams.active_webhook_count > 0` once per 30s bucket.
  */
 export async function resolveCachedDelegatedAndRecordSeen(
   deps: AppDeps,
@@ -157,213 +245,128 @@ export async function resolveCachedDelegatedAndRecordSeen(
   enforceOrgAllowlist(deps, principal)
   tenantCache.delete(key)
   tenantCache.set(key, cached)
-  const bucket = Math.floor(now.getTime() / 30_000)
-  const idempotencyKey = `deliver-resume:${cached.teamId}:${principal.uoaUserId}:${bucket}`
-  const visibleAt = new Date(0)
-  const recentThreshold = new Date(now.getTime() - LAST_SEEN_REFRESH_WINDOW_MS)
-  if (principal.tokenVersion !== null) {
-    const rows = await deps.db.$queryRaw<Array<{
-      tvOk: boolean
-      teamId: string | null
-      organizationId: string | null
-      schemaVersion: number | null
-      policyVersion: number | null
-      rejectedOrigins: string[] | null
-      requireOrigin: boolean | null
-      teamVisibilityOnlyApps: string[] | null
-    }>>`
-      WITH existing_tv AS (
-        SELECT token_version
-        FROM principal_token_versions
-        WHERE uoa_user_id = ${principal.uoaUserId}
-      ),
-      tv_upsert AS (
-        INSERT INTO principal_token_versions (uoa_user_id, token_version)
-        SELECT ${principal.uoaUserId}, ${principal.tokenVersion}
-        WHERE NOT EXISTS (
-          SELECT 1 FROM existing_tv WHERE token_version >= ${principal.tokenVersion}
-        )
-        ON CONFLICT (uoa_user_id) DO UPDATE
-          SET token_version = EXCLUDED.token_version, updated_at = now()
-          WHERE principal_token_versions.token_version <= EXCLUDED.token_version
-        RETURNING token_version
-      ),
-      tv_ok AS (
-        SELECT (
-          EXISTS (SELECT 1 FROM existing_tv WHERE token_version = ${principal.tokenVersion})
-          OR EXISTS (SELECT 1 FROM tv_upsert)
-        ) AS ok
-      ),
-      team_row AS (
-        SELECT t.id, t.organization_id, t.schema_version, t.policy_version,
-               t.rejected_origins, t.require_origin, t.team_visibility_only_apps
-        FROM teams t, tv_ok
-        WHERE tv_ok.ok AND t.id = ${cached.teamId}::uuid AND t.organization_id = ${cached.organizationId}::uuid
-      ),
-      seen AS (
-        INSERT INTO principal_last_seen (team_id, uoa_user_id, last_seen_at)
-        SELECT t.id, ${principal.uoaUserId}, ${now}
-        FROM team_row t
-        WHERE NOT EXISTS (
-          SELECT 1 FROM principal_last_seen s
-          WHERE s.team_id = t.id
-            AND s.uoa_user_id = ${principal.uoaUserId}
-            AND s.last_seen_at >= ${recentThreshold}
-        )
-        ON CONFLICT (team_id, uoa_user_id) DO UPDATE
-          SET last_seen_at = EXCLUDED.last_seen_at
-          WHERE principal_last_seen.last_seen_at < EXCLUDED.last_seen_at
-        RETURNING team_id
-      ),
-      enqueued AS (
-        INSERT INTO queue_jobs (
-          id, organization_id, team_id, type, priority, payload,
-          idempotency_key, max_attempts, visible_at, created_at, updated_at
-        )
-        SELECT
-          gen_random_uuid(),
-          t.organization_id,
-          t.id,
-          'change.deliver',
-          100,
-          jsonb_build_object('organizationId', t.organization_id::text, 'teamId', t.id::text),
-          ${idempotencyKey},
-          6,
-          ${visibleAt},
-          CURRENT_TIMESTAMP,
-          CURRENT_TIMESTAMP
-        FROM team_row t
-        WHERE EXISTS (
-          SELECT 1 FROM webhooks w
-          WHERE w.organization_id = t.organization_id
-            AND w.team_id = t.id
-            AND w.active = true
-            AND w.subscribing_uoa_user_id = ${principal.uoaUserId}
-        )
-        ON CONFLICT (idempotency_key) DO NOTHING
-        RETURNING id
-      )
-      SELECT
-        tv_ok.ok AS "tvOk",
-        t.id AS "teamId",
-        t.organization_id AS "organizationId",
-        t.schema_version AS "schemaVersion",
-        t.policy_version AS "policyVersion",
-        t.rejected_origins AS "rejectedOrigins",
-        t.require_origin AS "requireOrigin",
-        t.team_visibility_only_apps AS "teamVisibilityOnlyApps"
-      FROM tv_ok
-      LEFT JOIN team_row t ON true
-    `
-    const row = rows[0]
-    if (row === undefined || !row.tvOk) throw new TokenVersionRegressionError()
-    if (
-      row.teamId !== null && row.organizationId !== null
-      && row.schemaVersion !== null && row.policyVersion !== null
-    ) {
-      return {
-        teamId: row.teamId,
-        organizationId: row.organizationId,
-        schemaVersion: row.schemaVersion,
-        policyVersion: row.policyVersion,
-        ...(row.rejectedOrigins !== null && row.requireOrigin !== null && row.teamVisibilityOnlyApps !== null
-          ? {
-            writeGuard: {
-              rejectedOrigins: row.rejectedOrigins,
-              requireOrigin: row.requireOrigin,
-              teamVisibilityOnlyApps: row.teamVisibilityOnlyApps,
-            },
-          }
-          : {}),
-      }
-    }
-    tenantCache.delete(key)
-    return null
-  }
-  const rows = await deps.db.$queryRaw<Array<{
+
+  const nowMs = now.getTime()
+  const livenessKey = `${cached.teamId}:${principal.uoaUserId}`
+  const lastSeenMap = getBoundedDbMap(lastSeenRecordedAtByDb, deps.db)
+  const lastRecordedMs = lastSeenMap.get(livenessKey)
+  const needLastSeenWrite = lastRecordedMs === undefined
+    || nowMs < lastRecordedMs
+    || nowMs - lastRecordedMs >= LAST_SEEN_REFRESH_WINDOW_MS
+
+  let row: {
     teamId: string
     organizationId: string
     schemaVersion: number
     policyVersion: number
+    policyRevision: string
+    activeWebhookCount: number
     rejectedOrigins: string[]
     requireOrigin: boolean
     teamVisibilityOnlyApps: string[]
-  }>>`
-    WITH team_row AS (
-      SELECT id, organization_id, schema_version, policy_version,
-             rejected_origins, require_origin, team_visibility_only_apps
+    storedTokenVersion?: bigint | null
+  } | undefined
+
+  if (principal.tokenVersion !== null) {
+    const rows = await deps.db.$queryRaw<Array<{
+      teamId: string
+      organizationId: string
+      schemaVersion: number
+      policyVersion: number
+      policyRevision: string
+      activeWebhookCount: number
+      rejectedOrigins: string[]
+      requireOrigin: boolean
+      teamVisibilityOnlyApps: string[]
+      storedTokenVersion: bigint | null
+    }>>`
+      SELECT
+        t.id AS "teamId",
+        t.organization_id AS "organizationId",
+        t.schema_version AS "schemaVersion",
+        t.policy_version AS "policyVersion",
+        t.policy_revision::text AS "policyRevision",
+        t.active_webhook_count AS "activeWebhookCount",
+        t.rejected_origins AS "rejectedOrigins",
+        t.require_origin AS "requireOrigin",
+        t.team_visibility_only_apps AS "teamVisibilityOnlyApps",
+        ptv.token_version AS "storedTokenVersion"
+      FROM teams t
+      LEFT JOIN principal_token_versions ptv ON ptv.uoa_user_id = ${principal.uoaUserId}
+      WHERE t.id = ${cached.teamId}::uuid AND t.organization_id = ${cached.organizationId}::uuid
+    `
+    row = rows[0]
+    if (row === undefined) {
+      tenantCache.delete(key)
+      return null
+    }
+    if (row.storedTokenVersion !== null) {
+      const stored = Number(row.storedTokenVersion)
+      if (stored > principal.tokenVersion) throw new TokenVersionRegressionError()
+      if (stored < principal.tokenVersion) await enforceTokenVersion(deps.db, principal)
+    } else {
+      await enforceTokenVersion(deps.db, principal)
+    }
+  } else {
+    const rows = await deps.db.$queryRaw<Array<{
+      teamId: string
+      organizationId: string
+      schemaVersion: number
+      policyVersion: number
+      policyRevision: string
+      activeWebhookCount: number
+      rejectedOrigins: string[]
+      requireOrigin: boolean
+      teamVisibilityOnlyApps: string[]
+    }>>`
+      SELECT
+        id AS "teamId",
+        organization_id AS "organizationId",
+        schema_version AS "schemaVersion",
+        policy_version AS "policyVersion",
+        policy_revision::text AS "policyRevision",
+        active_webhook_count AS "activeWebhookCount",
+        rejected_origins AS "rejectedOrigins",
+        require_origin AS "requireOrigin",
+        team_visibility_only_apps AS "teamVisibilityOnlyApps"
       FROM teams
       WHERE id = ${cached.teamId}::uuid AND organization_id = ${cached.organizationId}::uuid
-    ),
-    seen AS (
-      INSERT INTO principal_last_seen (team_id, uoa_user_id, last_seen_at)
-      SELECT t.id, ${principal.uoaUserId}, ${now}
-      FROM team_row t
-      WHERE NOT EXISTS (
-        SELECT 1 FROM principal_last_seen s
-        WHERE s.team_id = t.id
-          AND s.uoa_user_id = ${principal.uoaUserId}
-          AND s.last_seen_at >= ${recentThreshold}
-      )
-      ON CONFLICT (team_id, uoa_user_id) DO UPDATE
-        SET last_seen_at = EXCLUDED.last_seen_at
-        WHERE principal_last_seen.last_seen_at < EXCLUDED.last_seen_at
-      RETURNING team_id
-    ),
-    enqueued AS (
-      INSERT INTO queue_jobs (
-        id, organization_id, team_id, type, priority, payload,
-        idempotency_key, max_attempts, visible_at, created_at, updated_at
-      )
-      SELECT
-        gen_random_uuid(),
-        t.organization_id,
-        t.id,
-        'change.deliver',
-        100,
-        jsonb_build_object('organizationId', t.organization_id::text, 'teamId', t.id::text),
-        ${idempotencyKey},
-        6,
-        ${visibleAt},
-        CURRENT_TIMESTAMP,
-        CURRENT_TIMESTAMP
-      FROM team_row t
-      WHERE EXISTS (
-        SELECT 1 FROM webhooks w
-        WHERE w.organization_id = t.organization_id
-          AND w.team_id = t.id
-          AND w.active = true
-          AND w.subscribing_uoa_user_id = ${principal.uoaUserId}
-      )
-      ON CONFLICT (idempotency_key) DO NOTHING
-      RETURNING id
-    )
-    SELECT
-      id AS "teamId",
-      organization_id AS "organizationId",
-      schema_version AS "schemaVersion",
-      policy_version AS "policyVersion",
-      rejected_origins AS "rejectedOrigins",
-      require_origin AS "requireOrigin",
-      team_visibility_only_apps AS "teamVisibilityOnlyApps"
-    FROM team_row
-  `
-  const current = rows[0]
-  if (current !== undefined) {
-    return {
-      teamId: current.teamId,
-      organizationId: current.organizationId,
-      schemaVersion: current.schemaVersion,
-      policyVersion: current.policyVersion,
-      writeGuard: {
-        rejectedOrigins: current.rejectedOrigins,
-        requireOrigin: current.requireOrigin,
-        teamVisibilityOnlyApps: current.teamVisibilityOnlyApps,
-      },
+    `
+    row = rows[0]
+    if (row === undefined) {
+      tenantCache.delete(key)
+      return null
     }
   }
-  tenantCache.delete(key)
-  return null
+
+  const bucket = Math.floor(nowMs / 30_000)
+  const needResume = row.activeWebhookCount > 0
+    && getBoundedDbMap(webhookResumeBucketByDb, deps.db).get(livenessKey) !== bucket
+
+  if (needLastSeenWrite && needResume) {
+    await Promise.all([
+      writePrincipalLastSeen(deps.db, row.teamId, principal.uoaUserId, now),
+      enqueueWebhookResumeIfSubscribed(deps.db, row.organizationId, row.teamId, principal.uoaUserId, bucket),
+    ])
+  } else if (needLastSeenWrite) {
+    await writePrincipalLastSeen(deps.db, row.teamId, principal.uoaUserId, now)
+  } else if (needResume) {
+    await enqueueWebhookResumeIfSubscribed(deps.db, row.organizationId, row.teamId, principal.uoaUserId, bucket)
+  }
+
+  return {
+    teamId: row.teamId,
+    organizationId: row.organizationId,
+    schemaVersion: row.schemaVersion,
+    policyVersion: row.policyVersion,
+    policyRevision: row.policyRevision,
+    activeWebhookCount: row.activeWebhookCount,
+    writeGuard: {
+      rejectedOrigins: row.rejectedOrigins,
+      requireOrigin: row.requireOrigin,
+      teamVisibilityOnlyApps: row.teamVisibilityOnlyApps,
+    },
+  }
 }
 
 async function provisionTenant(

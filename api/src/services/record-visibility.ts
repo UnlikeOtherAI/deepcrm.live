@@ -28,6 +28,21 @@ export async function findVisibleRecord(
   })
 }
 
+export async function findVisibleRecords(
+  db: Db,
+  ctx: ActorContext,
+  recordIds: readonly string[],
+): Promise<readonly VisibleRecord[]> {
+  if (recordIds.length === 0) return []
+  return db.record.findMany({
+    where: {
+      ...visibleWhere(ctx),
+      id: { in: [...new Set(recordIds)] },
+    },
+    select: { id: true, objectTypeId: true },
+  })
+}
+
 export async function findVisibleLiveRecords(
   db: Db,
   ctx: ActorContext,
@@ -61,28 +76,32 @@ export async function resolveVisibleRecord(
   ctx: ActorContext,
   recordId: string,
 ): Promise<ResolvedVisibleRecord> {
-  const original = await requireVisibleRecord(db, ctx, recordId)
-  const state = await db.record.findFirst({
-    where: { ...tenantWhere(ctx.tenant), id: original.id },
-    select: { mergedIntoId: true },
+  const original = await db.record.findFirst({
+    where: { ...visibleWhere(ctx), id: recordId },
+    select: { id: true, objectTypeId: true, mergedIntoId: true },
   })
-  if (state === null || state.mergedIntoId === null) return { record: original }
-  const survivor = await requireVisibleRecord(db, ctx, state.mergedIntoId)
-  const survivorState = await db.record.findFirst({
-    where: { ...tenantWhere(ctx.tenant), id: survivor.id },
-    select: { deletedAt: true, erasedAt: true, mergedIntoId: true },
+  if (original === null) throw new ServiceError(ErrorCode.NOT_FOUND, 'Record not found')
+  if (original.mergedIntoId === null) {
+    return { record: { id: original.id, objectTypeId: original.objectTypeId } }
+  }
+  const survivor = await db.record.findFirst({
+    where: { ...visibleWhere(ctx), id: original.mergedIntoId },
+    select: { id: true, objectTypeId: true, deletedAt: true, erasedAt: true, mergedIntoId: true },
   })
+  if (survivor === null) throw new ServiceError(ErrorCode.NOT_FOUND, 'Record not found')
   if (
-    survivorState === null
-    || survivorState.deletedAt !== null
-    || survivorState.erasedAt !== null
-    || survivorState.mergedIntoId !== null
+    survivor.deletedAt !== null
+    || survivor.erasedAt !== null
+    || survivor.mergedIntoId !== null
   ) {
     throw new ServiceError(ErrorCode.MERGED, 'Merged record survivor is unavailable', {
       redirect_to: survivor.id,
     })
   }
-  return { record: survivor, redirectedFrom: recordId }
+  return {
+    record: { id: survivor.id, objectTypeId: survivor.objectTypeId },
+    redirectedFrom: recordId,
+  }
 }
 
 export async function redactInvisibleDuplicate(

@@ -4,6 +4,8 @@ import type { AppDeps } from '../deps.js'
 import { resolveTenant, type TenantResolution } from './tenancy.js'
 
 const requestSchemaVersions = new WeakMap<ActorContext, number>()
+const requestPolicyRevisions = new WeakMap<ActorContext, string>()
+const requestActiveWebhookCounts = new WeakMap<ActorContext, number>()
 const requestWriteGuards = new WeakMap<ActorContext, WriteGuardPolicy>()
 
 export function getRequestSchemaVersion(ctx: ActorContext): number | undefined {
@@ -12,6 +14,22 @@ export function getRequestSchemaVersion(ctx: ActorContext): number | undefined {
 
 export function clearRequestSchemaVersion(ctx: ActorContext): void {
   requestSchemaVersions.delete(ctx)
+}
+
+export function getRequestPolicyRevision(ctx: ActorContext): string | undefined {
+  return requestPolicyRevisions.get(ctx)
+}
+
+export function clearRequestPolicyRevision(ctx: ActorContext): void {
+  requestPolicyRevisions.delete(ctx)
+}
+
+export function getRequestActiveWebhookCount(ctx: ActorContext): number | undefined {
+  return requestActiveWebhookCounts.get(ctx)
+}
+
+export function clearRequestActiveWebhookCount(ctx: ActorContext): void {
+  requestActiveWebhookCounts.delete(ctx)
 }
 
 export function getRequestWriteGuard(ctx: ActorContext): WriteGuardPolicy | undefined {
@@ -73,6 +91,8 @@ export function buildActorContextFromResolution(
     }
   }
   requestSchemaVersions.set(ctx, tenant.schemaVersion)
+  if (tenant.policyRevision !== undefined) requestPolicyRevisions.set(ctx, tenant.policyRevision)
+  if (tenant.activeWebhookCount !== undefined) requestActiveWebhookCounts.set(ctx, tenant.activeWebhookCount)
   if (tenant.writeGuard !== undefined) requestWriteGuards.set(ctx, tenant.writeGuard)
   return ctx
 }

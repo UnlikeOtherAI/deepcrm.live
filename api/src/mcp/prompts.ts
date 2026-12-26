@@ -1,4 +1,4 @@
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
+import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import {
   ErrorCode as McpErrorCode,
   GetPromptRequestSchema,
@@ -70,7 +70,7 @@ const PROMPTS: readonly PromptEntry[] = [
 ]
 
 const PROMPTS_BY_NAME = new Map(PROMPTS.map((entry) => [entry.name, entry]))
-const LIST_PROMPTS_RESULT = {
+export const LIST_PROMPTS_RESULT = {
   prompts: PROMPTS.map((entry) => ({
     name: entry.name,
     description: entry.description,
@@ -78,25 +78,33 @@ const LIST_PROMPTS_RESULT = {
   })),
 }
 
+export function getPromptDirect(
+  name: string,
+  rawArguments: unknown,
+): ReturnType<typeof userMessage> {
+  const prompt = PROMPTS_BY_NAME.get(name)
+  if (prompt === undefined) {
+    throw new McpError(McpErrorCode.InvalidParams, `Prompt ${name} not found`)
+  }
+  const parsed = prompt.schema.safeParse(rawArguments)
+  if (!parsed.success) {
+    throw new McpError(
+      McpErrorCode.InvalidParams,
+      `Invalid arguments for prompt ${name}: ${parsed.error.message}`,
+    )
+  }
+  const args: Record<string, string> = {}
+  for (const [key, value] of Object.entries(parsed.data)) {
+    if (typeof value === 'string') args[key] = value
+  }
+  return prompt.render(args)
+}
+
 export function registerPrompts(server: McpServer): void {
   server.server.registerCapabilities({ prompts: { listChanged: true } })
   server.server.setRequestHandler(ListPromptsRequestSchema, () => LIST_PROMPTS_RESULT)
-  server.server.setRequestHandler(GetPromptRequestSchema, (request) => {
-    const prompt = PROMPTS_BY_NAME.get(request.params.name)
-    if (prompt === undefined) {
-      throw new McpError(McpErrorCode.InvalidParams, `Prompt ${request.params.name} not found`)
-    }
-    const parsed = prompt.schema.safeParse(request.params.arguments)
-    if (!parsed.success) {
-      throw new McpError(
-        McpErrorCode.InvalidParams,
-        `Invalid arguments for prompt ${request.params.name}: ${parsed.error.message}`,
-      )
-    }
-    const args: Record<string, string> = {}
-    for (const [key, value] of Object.entries(parsed.data)) {
-      if (typeof value === 'string') args[key] = value
-    }
-    return prompt.render(args)
-  })
+  server.server.setRequestHandler(
+    GetPromptRequestSchema,
+    (request) => getPromptDirect(request.params.name, request.params.arguments),
+  )
 }

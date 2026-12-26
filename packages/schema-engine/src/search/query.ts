@@ -44,12 +44,24 @@ function access(
   return multiObjectRowAccess(scope.tenant, scope.ctx, objectTypes, scope.allowedObjectTypeIds)
 }
 
+function searchTableFilter(
+  tenant: TenantRef,
+  objects: readonly LoadedObjectType[],
+): Prisma.Sql {
+  if (objects.length === 0) return Prisma.sql`false`
+  const ids = Prisma.join(objects.map((object) => Prisma.sql`${object.id}::uuid`))
+  return Prisma.sql`s.organization_id = ${tenant.organizationId}::uuid
+    AND s.team_id = ${tenant.teamId}::uuid
+    AND s.object_type_id IN (${ids})`
+}
+
 export function searchQuery(input: SearchQueryInput): Prisma.Sql {
   const objects = input.objectTypes ?? input.scope.objectTypes
   return Prisma.sql`
     SELECT ${input.select}
     FROM record_search s JOIN records r ON r.id = s.record_id
-    WHERE (${access(input.scope, objects)})
+    WHERE ${searchTableFilter(input.scope.tenant, objects)}
+      AND (${access(input.scope, objects)})
       ${input.where === undefined ? Prisma.empty : Prisma.sql`AND ${input.where}`}
     ${input.orderBy === undefined ? Prisma.empty : Prisma.sql`ORDER BY ${input.orderBy}`}
     ${input.limit === undefined ? Prisma.empty : Prisma.sql`LIMIT ${input.limit}`}
@@ -106,16 +118,19 @@ export async function keywordSearch(
   scope: SearchScope,
   query: string,
 ): Promise<SearchHit[]> {
-  const rows = await tx.$queryRaw<RawHit[]>(searchQuery({
-    scope,
-    select: Prisma.sql`r.id AS "recordId", r.object_type_id AS "objectTypeId",
+  const rows = await tx.$queryRaw<RawHit[]>(Prisma.sql`
+    WITH tsq AS (SELECT plainto_tsquery('simple', ${query}) AS q)
+    SELECT r.id AS "recordId", r.object_type_id AS "objectTypeId",
       r.display_name AS "displayName",
-      ts_rank(s.tsv, plainto_tsquery('simple', ${query}))::float8 AS score,
-      'keyword'::text AS match`,
-    where: Prisma.sql`s.tsv @@ plainto_tsquery('simple', ${query})`,
-    orderBy: Prisma.sql`score DESC, r.id ASC`,
-    limit: scope.limit,
-  }))
+      ts_rank(s.tsv, tsq.q)::float8 AS score,
+      'keyword'::text AS match
+    FROM tsq, record_search s JOIN records r ON r.id = s.record_id
+    WHERE ${searchTableFilter(scope.tenant, scope.objectTypes)}
+      AND (${access(scope)})
+      AND s.tsv @@ tsq.q
+    ORDER BY score DESC, r.id ASC
+    LIMIT ${scope.limit}
+  `)
   return parseHits(rows)
 }
 
@@ -147,21 +162,24 @@ export async function hybridSearch(
   embedder: Embedder,
 ): Promise<SearchHit[]> {
   const queryVector = await vector(tx, scope, { query }, embedder)
+  const searchFilter = searchTableFilter(scope.tenant, scope.objectTypes)
   const accessSql = access(scope)
   const rows = await tx.$queryRaw<RawHit[]>(Prisma.sql`
-    WITH keyword AS (
+    WITH tsq AS (
+      SELECT plainto_tsquery('simple', ${query}) AS q
+    ), keyword AS (
       SELECT r.id AS record_id, row_number() OVER (
-        ORDER BY ts_rank(s.tsv, plainto_tsquery('simple', ${query})) DESC, r.id
+        ORDER BY ts_rank(s.tsv, tsq.q) DESC, r.id
       ) AS rank
-      FROM record_search s JOIN records r ON r.id = s.record_id
-      WHERE (${accessSql}) AND s.tsv @@ plainto_tsquery('simple', ${query})
-      ORDER BY ts_rank(s.tsv, plainto_tsquery('simple', ${query})) DESC, r.id LIMIT 50
+      FROM tsq, record_search s JOIN records r ON r.id = s.record_id
+      WHERE ${searchFilter} AND (${accessSql}) AND s.tsv @@ tsq.q
+      ORDER BY ts_rank(s.tsv, tsq.q) DESC, r.id LIMIT 50
     ), semantic AS (
       SELECT r.id AS record_id, row_number() OVER (
         ORDER BY s.embedding <=> ${queryVector}::vector, r.id
       ) AS rank
       FROM record_search s JOIN records r ON r.id = s.record_id
-      WHERE (${accessSql}) AND s.embedding IS NOT NULL AND s.embedding_model = ${embedder.model}
+      WHERE ${searchFilter} AND (${accessSql}) AND s.embedding IS NOT NULL AND s.embedding_model = ${embedder.model}
       ORDER BY s.embedding <=> ${queryVector}::vector, r.id LIMIT 50
     ), fused AS (
       SELECT COALESCE(keyword.record_id, semantic.record_id) AS record_id,

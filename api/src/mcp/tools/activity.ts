@@ -7,10 +7,10 @@ import { addNote, logActivity } from '../../services/activity.js'
 import { createTask, listTasks, updateTask } from '../../services/tasks.js'
 import { recordTimeline } from '../../services/timeline.js'
 import { defineStaticTool, type StaticToolRegistry } from './register.js'
-import { ok } from './result.js'
+import { okJson } from './result.js'
 
 function jsonResult(value: Record<string, unknown>) {
-  return ok(value, JSON.stringify(value))
+  return okJson(value)
 }
 
 export function registerActivityTools(registry: StaticToolRegistry): void {

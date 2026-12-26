@@ -1,4 +1,4 @@
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
+import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { UriTemplate, type Variables } from '@modelcontextprotocol/sdk/shared/uriTemplate.js'
 import {
   ErrorCode as McpErrorCode,
@@ -261,29 +261,38 @@ const STATIC_RESOURCE_TEMPLATES: readonly StaticResourceTemplate[] = [
 ]
 
 const RESOURCES_BY_URI = new Map(STATIC_RESOURCES.map((entry) => [entry.uri, entry]))
-const LIST_RESOURCES_RESULT = {
+export const LIST_RESOURCES_RESULT = {
   resources: STATIC_RESOURCES.map(({ uri, name, title, description, mimeType }) => ({
     uri, name, title, description, mimeType,
   })),
 }
-const LIST_RESOURCE_TEMPLATES_RESULT = {
+export const LIST_RESOURCE_TEMPLATES_RESULT = {
   resourceTemplates: STATIC_RESOURCE_TEMPLATES.map(({ name, uriTemplate, title, description, mimeType }) => ({
     name, uriTemplate, title, description, mimeType,
   })),
+}
+
+export async function readResourceDirect(
+  rawUri: string,
+  ctx: ActorContext,
+  deps: AppDeps,
+): Promise<ReadResourceResult> {
+  const uri = new URL(rawUri)
+  const exact = RESOURCES_BY_URI.get(uri.toString())
+  if (exact !== undefined) return exact.read(uri, ctx, deps)
+  for (const template of STATIC_RESOURCE_TEMPLATES) {
+    const variables = template.matcher.match(uri.toString())
+    if (variables !== null) return template.read(uri, variables, ctx, deps)
+  }
+  throw new McpError(McpErrorCode.InvalidParams, `Resource ${uri} not found`)
 }
 
 export function registerResources(server: McpServer, ctx: ActorContext, deps: AppDeps): void {
   server.server.registerCapabilities({ resources: { listChanged: true } })
   server.server.setRequestHandler(ListResourcesRequestSchema, () => LIST_RESOURCES_RESULT)
   server.server.setRequestHandler(ListResourceTemplatesRequestSchema, () => LIST_RESOURCE_TEMPLATES_RESULT)
-  server.server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
-    const uri = new URL(request.params.uri)
-    const exact = RESOURCES_BY_URI.get(uri.toString())
-    if (exact !== undefined) return exact.read(uri, ctx, deps)
-    for (const template of STATIC_RESOURCE_TEMPLATES) {
-      const variables = template.matcher.match(uri.toString())
-      if (variables !== null) return template.read(uri, variables, ctx, deps)
-    }
-    throw new McpError(McpErrorCode.InvalidParams, `Resource ${uri} not found`)
-  })
+  server.server.setRequestHandler(
+    ReadResourceRequestSchema,
+    async (request) => readResourceDirect(request.params.uri, ctx, deps),
+  )
 }

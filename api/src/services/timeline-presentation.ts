@@ -28,13 +28,27 @@ type JsonValue = QueryRecord['data'][string]
 function isJsonValue(value: unknown): value is JsonValue {
   if (value === null || typeof value === 'string' || typeof value === 'boolean') return true
   if (typeof value === 'number') return Number.isFinite(value)
-  if (Array.isArray(value)) return value.every(isJsonValue)
-  return typeof value === 'object' && value !== null && Object.values(value).every(isJsonValue)
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      if (!isJsonValue(value[i])) return false
+    }
+    return true
+  }
+  if (typeof value !== 'object') return false
+  const record = value as Record<string, unknown>
+  for (const key in record) {
+    if (Object.prototype.hasOwnProperty.call(record, key) && !isJsonValue(record[key])) return false
+  }
+  return true
 }
 
 function isJsonObject(value: unknown): value is QueryRecord['data'] {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    && Object.values(value).every(isJsonValue)
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const record = value as Record<string, unknown>
+  for (const key in record) {
+    if (Object.prototype.hasOwnProperty.call(record, key) && !isJsonValue(record[key])) return false
+  }
+  return true
 }
 
 function queryRecord(row: RecordRow): QueryRecord {

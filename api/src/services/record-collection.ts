@@ -36,7 +36,7 @@ export async function getManyRecords(
     if (ids.length === 0) return { records: [], missing: [] }
     const uniqueIds = [...new Set(ids)]
     const teamScopes = [{ scope: 'team' as const, id: ctx.tenant.teamId }]
-    const [rows, schema, evaluator, links] = await Promise.all([
+    const [rows, schema, evaluator] = await Promise.all([
       deps.db.record.findMany({
         where: {
           ...visibleWhere(ctx),
@@ -66,20 +66,6 @@ export async function getManyRecords(
         { resourceType: 'record', action: 'view', scopes: teamScopes },
         { resourceType: 'attribute', action: 'view', scopes: teamScopes },
       ]),
-      deps.db.recordLink.findMany({
-        where: {
-          organizationId: ctx.tenant.organizationId,
-          teamId: ctx.tenant.teamId,
-          fromRecordId: { in: uniqueIds },
-          activeUntil: null,
-        },
-        select: {
-          fromRecordId: true,
-          relationTypeId: true,
-          toRecordId: true,
-          position: true,
-        },
-      }),
     ])
     const candidates = rows.map(asQueryRecord).filter((record) => (
       schema.objectTypesById.get(record.objectTypeId)?.archivedAt === null
@@ -88,10 +74,25 @@ export async function getManyRecords(
       const decision = evaluator.evaluate(recordRequest(ctx, record))
       return decision.allowed && !decision.requiresApproval
     })
-    const permittedIds = new Set(permittedRows.map((record) => record.id))
+    const idsNeedingLinks = permittedRows
+      .filter((record) => (schema.backingRelationsByObjectTypeId.get(record.objectTypeId)?.length ?? 0) > 0)
+      .map((record) => record.id)
+    const links = idsNeedingLinks.length === 0 ? [] : await deps.db.recordLink.findMany({
+      where: {
+        organizationId: ctx.tenant.organizationId,
+        teamId: ctx.tenant.teamId,
+        fromRecordId: { in: idsNeedingLinks },
+        activeUntil: null,
+      },
+      select: {
+        fromRecordId: true,
+        relationTypeId: true,
+        toRecordId: true,
+        position: true,
+      },
+    })
     const linksByRecord = new Map<string, typeof links>()
     for (const link of links) {
-      if (!permittedIds.has(link.fromRecordId)) continue
       let bucket = linksByRecord.get(link.fromRecordId)
       if (bucket === undefined) {
         bucket = []

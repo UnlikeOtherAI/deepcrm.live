@@ -29,9 +29,11 @@ import {
   reauthorizeAssertReplay,
 } from './record-inline-links.js'
 import {
+  assertDeferredRecordWrite,
   authorizeRecordWrite,
   attributePolicies,
   commonArgs,
+  DeferredRecordPolicyError,
   metadataArgs,
   objectIdScopes,
   objectScopes,
@@ -120,7 +122,7 @@ async function runWrite(
         ...(initial.duplicates === undefined ? {} : { duplicates: initial.duplicates }),
       }
       if (engineResult.changed) await enqueueRecordMutationEffects(
-        serviceTx, ctx, engineResult.sequences, engineResult.touchedRecordIds,
+        serviceTx, ctx, engineResult.sequences, engineResult.touchedRecordIds, schema,
       )
       await storeIdempotencyReplay(serviceTx, ctx, reservation, result)
       if (!engineResult.changed) return result
@@ -143,6 +145,10 @@ async function runWrite(
       return result
     })
   } catch (error) {
+    if (error instanceof DeferredRecordPolicyError) {
+      await writeRecordDeniedAudit(deps, ctx, descriptor)
+      throw error.causeError
+    }
     if (isInlineLinkPolicyError(error)) await writeRecordDeniedAudit(deps, ctx, descriptor)
     throw error
   }
@@ -243,9 +249,11 @@ async function updateRecordOperation(
 ): Promise<RecordServiceResult> {
   return recordBoundary(deps.db, deps.ids, ctx, async () => {
     const teamScopes = [{ scope: 'team' as const, id: ctx.tenant.teamId }]
-    const [schema, record, evaluator] = await Promise.all([
+    const deferRecordRead = input.idempotencyKey === undefined
+      && (input.links === undefined || input.links.length === 0)
+    const [schema, preloadedRecord, evaluator] = await Promise.all([
       loadRequestSchema(deps, ctx),
-      requireVisibleRecord(deps.db, ctx, input.recordId),
+      deferRecordRead ? Promise.resolve(null) : requireVisibleRecord(deps.db, ctx, input.recordId),
       loadPolicyEvaluator(deps.db, ctx, [
         { resourceType: 'record', action: 'edit', scopes: teamScopes },
         { resourceType: 'attribute', action: 'edit', scopes: teamScopes },
@@ -253,45 +261,57 @@ async function updateRecordOperation(
         { resourceType: 'attribute', action: 'view', scopes: teamScopes },
       ]),
     ])
-    const scopes = recordScopes(ctx, record)
     const { reason, idempotencyKey, ...engineInput } = input
+    const scopes = preloadedRecord === null ? teamScopes : recordScopes(ctx, preloadedRecord)
     const descriptor: WriteDescriptor = {
       tool: integration.tool, action: 'edit', scopes,
       args: {
-        recordId: input.recordId, data: input.data,
-        ...metadataArgs(input),
+        recordId: input.recordId, data: input.data, ...metadataArgs(input),
         ...(input.expectedVersion === undefined ? {} : { expectedVersion: input.expectedVersion }),
         ...commonArgs(input),
       },
       idempotencyKey, reason, resourceId: input.recordId,
     }
-    const authorization = [
-      recordPolicy(descriptor.action, scopes),
-      ...attributePolicies(schema, record.objectTypeId, input.data, scopes),
-    ]
-    const objectType = schema.objectTypesById.get(record.objectTypeId)
-    if (objectType === undefined) throw new ServiceError(ErrorCode.INTERNAL, 'Record schema is missing')
-    await validateActorReferences(deps.db, ctx, schema, {
-      objectType: objectType.slug,
-      data: input.data,
-      owner: input.owner,
-      visibleTo: input.visibleTo,
-    })
-    try {
-      await preflightInlineLinks(deps.db, ctx, schema, input.links, input.recordId)
-    } catch (error) {
-      if (error instanceof ServiceError && (
-        error.code === ErrorCode.POLICY_DENIED || error.code === ErrorCode.APPROVAL_REQUIRED
-      )) await writeRecordDeniedAudit(deps, ctx, descriptor)
-      throw error
+    let authorization: PolicyRequest[] | null = null
+    if (preloadedRecord !== null) {
+      authorization = [
+        recordPolicy(descriptor.action, scopes),
+        ...attributePolicies(schema, preloadedRecord.objectTypeId, input.data, scopes),
+      ]
+      const objectType = schema.objectTypesById.get(preloadedRecord.objectTypeId)
+      if (objectType === undefined) throw new ServiceError(ErrorCode.INTERNAL, 'Record schema is missing')
+      await validateActorReferences(deps.db, ctx, schema, {
+        objectType: objectType.slug, data: input.data, owner: input.owner, visibleTo: input.visibleTo,
+      })
+      try {
+        await preflightInlineLinks(deps.db, ctx, schema, input.links, input.recordId)
+      } catch (error) {
+        if (error instanceof ServiceError && (
+          error.code === ErrorCode.POLICY_DENIED || error.code === ErrorCode.APPROVAL_REQUIRED
+        )) await writeRecordDeniedAudit(deps, ctx, descriptor)
+        throw error
+      }
     }
     return runWrite(deps, ctx, descriptor, authorization, null, schema, async (tx) => {
       const inlineLinkAuthorizer = await inlineAuthorizer(tx, ctx, schema)
-      const result = await engineUpdateRecord(
-        tx, ctx, schema,
-        { ...engineInput, reason, inlineLinkAuthorizer, writeGuard: getRequestWriteGuard(ctx) },
-        deps.linkWriter,
-      )
+      const deferred = preloadedRecord === null ? {
+        requireVisible: true,
+        authorizeLoadedRecord: async (loaded: { id: string; objectTypeId: string }) => {
+          const loadedScopes = recordScopes(ctx, loaded)
+          assertDeferredRecordWrite(evaluator, [
+            recordPolicy(descriptor.action, loadedScopes),
+            ...attributePolicies(schema, loaded.objectTypeId, input.data, loadedScopes),
+          ])
+          const objectType = schema.objectTypesById.get(loaded.objectTypeId)
+          if (objectType === undefined) throw new ServiceError(ErrorCode.INTERNAL, 'Record schema is missing')
+          await validateActorReferences(deps.db, ctx, schema, {
+            objectType: objectType.slug, data: input.data, owner: input.owner, visibleTo: input.visibleTo,
+          })
+        },
+      } : {}
+      const result = await engineUpdateRecord(tx, ctx, schema, {
+        ...engineInput, reason, inlineLinkAuthorizer, writeGuard: getRequestWriteGuard(ctx), ...deferred,
+      }, deps.linkWriter)
       await integration.afterWrite(tx)
       return result
     }, undefined, undefined, evaluator)

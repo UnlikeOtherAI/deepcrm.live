@@ -1,6 +1,7 @@
 import type { AttributeType } from '@deepcrm/db'
 
 import type { ExampleValue } from '../attribute-types/index.js'
+import type { JsonValue } from './json.js'
 
 export type LinkIntent = {
   kind: 'record_reference'
@@ -17,7 +18,7 @@ export type LinkIntent = {
  */
 export type ValidationIssue = { path: string; message: string; type?: AttributeType; expected?: ExampleValue }
 export type ValidatedRecordData = {
-  data: Record<string, unknown>
+  data: Record<string, JsonValue>
   linkOps: LinkIntent[]
   issues: ValidationIssue[]
 }

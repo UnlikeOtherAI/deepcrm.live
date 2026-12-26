@@ -7,7 +7,6 @@ import { getAttributeType } from '../attribute-types/index.js'
 import type { LoadedAttribute, LoadedObjectType, LoadedSchema } from '../schema/load.js'
 import type { RecordTx } from '../schema/tx.js'
 import { canonicalJson, type JsonValue } from './json.js'
-import { lockKeys } from './locks.js'
 
 export function keyHash(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex')
@@ -80,15 +79,27 @@ export function uniqueKeysChanged(
   before: Record<string, JsonValue>,
   after: Record<string, JsonValue>,
 ): boolean {
-  const prev = uniqueKeysForData(objectType, before)
-  const next = uniqueKeysForData(objectType, after)
-  if (prev.length !== next.length) return true
-  for (let i = 0; i < prev.length; i += 1) {
-    if (
-      prev[i]?.attributeId !== next[i]?.attributeId
-      || prev[i]?.normalizedHash !== next[i]?.normalizedHash
-    ) {
-      return true
+  for (let i = 0; i < objectType.attributes.length; i += 1) {
+    const attribute = objectType.attributes[i]
+    if (attribute === undefined || !attribute.isUnique) continue
+    const prevValue = before[attribute.slug]
+    const nextValue = after[attribute.slug]
+    if (prevValue === nextValue) continue
+    if (prevValue === undefined || nextValue === undefined) return true
+    if (typeof prevValue !== 'object' && typeof nextValue !== 'object') {
+      const type = getAttributeType(attribute.type)
+      const prevNorm = type.normalize(prevValue, attribute.config) ?? canonicalJson(prevValue)
+      const nextNorm = type.normalize(nextValue, attribute.config) ?? canonicalJson(nextValue)
+      if (prevNorm !== nextNorm) return true
+      continue
+    }
+    const type = getAttributeType(attribute.type)
+    const normalize = (item: unknown) => type.normalize(item, attribute.config)
+    const prevNorms = normalizedValues(prevValue, attribute.isMulti, normalize).sort()
+    const nextNorms = normalizedValues(nextValue, attribute.isMulti, normalize).sort()
+    if (prevNorms.length !== nextNorms.length) return true
+    for (let j = 0; j < prevNorms.length; j += 1) {
+      if (prevNorms[j] !== nextNorms[j]) return true
     }
   }
   return false
@@ -110,14 +121,14 @@ export async function syncUniqueKeys(
     })
     return
   }
-  await lockKeys(tx, schema.teamId, keys.map((key) => `${key.attributeId}:${key.normalizedHash}`))
   if (!isNewRecord) {
     await tx.recordUniqueKey.deleteMany({
       where: { organizationId: objectType.organizationId, teamId: schema.teamId, recordId },
     })
   }
-  // Advisory key locks serialize concurrent writers for every (attributeId, normalizedHash),
-  // so skipDuplicates detects real collisions without per-write SAVEPOINT round-trips.
+  // Keys are deterministically sorted by (attributeId, normalizedHash), so PostgreSQL's
+  // unique index with ON CONFLICT DO NOTHING serializes concurrent writers cleanly
+  // without an extra advisory lock round-trip.
   const inserted = await tx.recordUniqueKey.createMany({
     data: keys.map((key) => ({
       organizationId: objectType.organizationId,

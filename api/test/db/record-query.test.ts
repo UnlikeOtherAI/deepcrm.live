@@ -281,11 +281,11 @@ describe('record query service', () => {
       objectType: 'person', attributes: ['name'], limit: 1,
     })
     expect(policyLoads).toBe(1)
-    expect(linkLoads).toBe(1)
+    expect(linkLoads).toBe(0)
     await queryRecords(tracedDeps, context(target), {
       objectType: 'person', attributes: ['company', 'emails', 'name', 'phones', 'title'], limit: 12,
     })
     expect(policyLoads).toBe(2)
-    expect(linkLoads).toBe(2)
+    expect(linkLoads).toBe(1)
   })
 })

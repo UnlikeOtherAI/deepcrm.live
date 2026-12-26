@@ -36,6 +36,7 @@ import {
   selectedAttribute,
   selectedObjectType,
 } from './record-query-authorization.js'
+import { buildQueryPolicyHints } from './record-query.js'
 import { enqueueDerivedRefresh } from './record-mutation-effects.js'
 import { runSchemaDefine } from './schema.js'
 
@@ -324,6 +325,7 @@ export async function setPipelineStage(deps: AppDeps, ctx: ActorContext, input: 
               ctx,
               [pending.recordId],
               `derived:${ctx.tenant.teamId}:stage:${pending.intervalId ?? pending.recordId}`,
+              schema,
             )
           }
         },
@@ -360,7 +362,11 @@ export async function pipelineSummary(
     const recordRequest: PolicyRequest = { resourceType: 'record', action: 'view', scopes }
     const attributeRequests = sensitiveAttributes.map((attribute) => attributeRequest(scopes, attribute))
     await preauthorize(deps, ctx, objectType, evaluator, [recordRequest, ...attributeRequests], 'crm_pipeline_summary')
-    const result = await enginePipelineSummary(deps.db, ctx.tenant, ctx, schema, objectType, normalized)
+    const policyHints = buildQueryPolicyHints(evaluator, scopes, sensitiveAttributes)
+    const result = await enginePipelineSummary(deps.db, ctx.tenant, ctx, schema, objectType, {
+      ...normalized,
+      ...(policyHints === undefined ? {} : { policyHints }),
+    })
     return CrmPipelineSummary.out.parse({
       stages: result.stages.map((stage) => ({
         id: stage.id,

@@ -277,20 +277,37 @@ export async function checkSuppression(
   input: SuppressionCheckInput,
 ): Promise<{ results: SuppressionCheckResult[] }> {
   await authorizeSuppression(deps, ctx, 'view', 'crm_suppression_check')
-  const results = await Promise.all(input.entries.map(async (entry) => {
-    const keyHash = suppressionHash(entry.kind, entry.value)
-    const rows = await deps.db.suppressionEntry.findMany({
-      where: {
-        organizationId: ctx.tenant.organizationId,
-        teamId: ctx.tenant.teamId,
-        kind: entry.kind,
-        keyHash,
-        channel: { in: ['all', entry.channel] },
-        OR: [{ expiresAt: null }, { expiresAt: { gt: ctx.now } }],
-      },
-      orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
-    })
-    const selected = rows.find((row) => row.channel === entry.channel) ?? rows[0]
+  if (input.entries.length === 0) return { results: [] }
+  const hashedEntries = input.entries.map((entry) => ({
+    entry,
+    keyHash: suppressionHash(entry.kind, entry.value),
+  }))
+  const uniqueHashes = [...new Set(hashedEntries.map((item) => item.keyHash))]
+  const uniqueKinds = [...new Set(hashedEntries.map((item) => item.entry.kind))]
+  const rows = await deps.db.suppressionEntry.findMany({
+    where: {
+      organizationId: ctx.tenant.organizationId,
+      teamId: ctx.tenant.teamId,
+      kind: { in: uniqueKinds },
+      keyHash: { in: uniqueHashes },
+      OR: [{ expiresAt: null }, { expiresAt: { gt: ctx.now } }],
+    },
+    orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
+  })
+  const rowsByKey = new Map<string, typeof rows>()
+  for (const row of rows) {
+    const key = `${row.kind}:${row.keyHash}`
+    let bucket = rowsByKey.get(key)
+    if (bucket === undefined) {
+      bucket = []
+      rowsByKey.set(key, bucket)
+    }
+    bucket.push(row)
+  }
+  const results: SuppressionCheckResult[] = hashedEntries.map(({ entry, keyHash }) => {
+    const candidates = rowsByKey.get(`${entry.kind}:${keyHash}`) ?? []
+    const matching = candidates.filter((row) => row.channel === 'all' || row.channel === entry.channel)
+    const selected = matching.find((row) => row.channel === entry.channel) ?? matching[0]
     if (selected === undefined) return { kind: entry.kind, suppressed: false }
     return {
       kind: entry.kind,
@@ -298,7 +315,7 @@ export async function checkSuppression(
       reason: selected.reason,
       ...(selected.subReason === null ? {} : { sub_reason: selected.subReason }),
     }
-  }))
+  })
   return { results }
 }
 

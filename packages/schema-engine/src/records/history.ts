@@ -64,11 +64,25 @@ export type HistoricalChange = Readonly<{
   occurred_at: string
 }>
 
+export type RecordHistorySummary = Readonly<{
+  id: string
+  displayName: string
+  objectType: Readonly<{ slug: string }>
+}>
+
+export type HistoryRelationMeta = Readonly<{
+  slug: string
+  projectionAttributeSlug: string | null
+}>
+
 export type RecordHistoryInput = HistoryVisibility & Readonly<{
   recordId: string
   attributes?: readonly string[]
   after?: HistoryCursorState
   limit?: number
+  preloadedSummary?: RecordHistorySummary
+  relationsById?: ReadonlyMap<string, HistoryRelationMeta>
+  resolveVisibleLinkedRecordIds?: (relatedRecordIds: readonly string[]) => Promise<ReadonlySet<string>>
 }>
 
 export type RecordHistoryPage = Readonly<{
@@ -419,6 +433,16 @@ export async function recordChangesByIds(
   })
 }
 
+function relatedRecordIdFromRow(row: HistoryRow, recordId: string): string | null {
+  if (row.kind !== 'link' && row.kind !== 'unlink') return null
+  const value = row.newValue ?? row.oldValue
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return null
+  const from = Reflect.get(value, 'from_record_id')
+  const to = Reflect.get(value, 'to_record_id')
+  if (typeof from !== 'string' || typeof to !== 'string') return null
+  return from === recordId ? to : (to === recordId ? from : null)
+}
+
 export async function recordHistory(
   tx: HistoryTx,
   tenant: TenantRef,
@@ -428,7 +452,7 @@ export async function recordHistory(
   if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
     throw new ServiceError(ErrorCode.VALIDATION_FAILED, 'History limit is invalid')
   }
-  const summary = await tx.record.findFirst({
+  const summary = input.preloadedSummary ?? await tx.record.findFirst({
     where: { ...tenantWhere(tenant), id: input.recordId },
     select: { id: true, displayName: true, objectType: { select: { slug: true } } },
   })
@@ -451,10 +475,22 @@ export async function recordHistory(
     take: limit + 1,
   })
   const page = rows.slice(0, limit)
-  const relations = await changeRelations(tx, tenant, page)
+  const relations = input.relationsById ?? await changeRelations(tx, tenant, page)
+  let visibilityOptions: HistoryVisibility = input
+  if (input.visibleLinkedRecordIds === undefined && input.resolveVisibleLinkedRecordIds !== undefined) {
+    const relatedIds: string[] = []
+    for (const row of page) {
+      const related = relatedRecordIdFromRow(row, input.recordId)
+      if (related !== null) relatedIds.push(related)
+    }
+    const visibleLinked = relatedIds.length === 0
+      ? new Set<string>()
+      : await input.resolveVisibleLinkedRecordIds(relatedIds)
+    visibilityOptions = { ...input, visibleLinkedRecordIds: visibleLinked }
+  }
   const last = page.at(-1)
   return {
-    changes: page.map((row) => serializeChange(row, input.recordId, summary, relations, input)),
+    changes: page.map((row) => serializeChange(row, input.recordId, summary, relations, visibilityOptions)),
     next: rows.length > limit && last !== undefined ? cursor(last) : null,
   }
 }

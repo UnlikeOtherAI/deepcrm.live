@@ -9,8 +9,8 @@ import {
 } from '@deepcrm/schemas'
 import {
   attributeExample,
+  compiledAttributeValueSchema,
   findUniqueRecord,
-  getAttributeType,
   keyHash,
   listLinks,
   normalizedAttributeValue,
@@ -48,9 +48,11 @@ export type RecordLinkOut = {
   active_until: string | null
 }
 
+type RelatedSummary = Pick<RecordOut, 'id' | 'object_type' | 'display_name'>
+
 export type GetRecordResult = {
   record: RecordOut
-  links?: Record<string, Array<{ link: RecordLinkOut; related: Pick<RecordOut, 'id' | 'object_type' | 'display_name'> }>>
+  links?: Record<string, Array<{ link: RecordLinkOut; related: RelatedSummary }>>
   timeline?: RecordTimelineResult['items']
 }
 
@@ -134,9 +136,10 @@ function invalidMatchValue(attribute: LoadedObjectType['attributes'][number]): n
 function parsedUniqueValues(attribute: LoadedObjectType['attributes'][number], value: unknown): JsonValue[] {
   const supplied = attribute.isMulti && Array.isArray(value) ? value : [value]
   if (supplied.length === 0) invalid('/value', 'Match value must not be empty')
+  const schema = compiledAttributeValueSchema(attribute)
   const values: JsonValue[] = []
   for (const item of supplied) {
-    const validation = getAttributeType(attribute.type).valueSchema(attribute.config).safeParse(item)
+    const validation = schema.safeParse(item)
     if (!validation.success) invalidMatchValue(attribute)
     if (!isJsonValue(validation.data)) invalidMatchValue(attribute)
     values.push(validation.data)
@@ -159,13 +162,27 @@ function recordRequest(ctx: ActorContext, record: Pick<QueryRecord, 'id' | 'obje
 function isJsonValue(value: unknown): value is JsonValue {
   if (value === null || typeof value === 'string' || typeof value === 'boolean') return true
   if (typeof value === 'number') return Number.isFinite(value)
-  if (Array.isArray(value)) return value.every(isJsonValue)
-  return typeof value === 'object' && value !== null && Object.values(value).every(isJsonValue)
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      if (!isJsonValue(value[i])) return false
+    }
+    return true
+  }
+  if (typeof value !== 'object') return false
+  const record = value as Record<string, unknown>
+  for (const key in record) {
+    if (Object.prototype.hasOwnProperty.call(record, key) && !isJsonValue(record[key])) return false
+  }
+  return true
 }
 
 function isJsonObject(value: unknown): value is QueryRecord['data'] {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    && Object.values(value).every(isJsonValue)
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const record = value as Record<string, unknown>
+  for (const key in record) {
+    if (Object.prototype.hasOwnProperty.call(record, key) && !isJsonValue(record[key])) return false
+  }
+  return true
 }
 
 export function asQueryRecord(row: {
@@ -207,6 +224,77 @@ async function visibleRecord(
     select: RECORD_READ_SELECT,
   })
   if (original === null) throw new ServiceError(ErrorCode.NOT_FOUND, 'Record not found')
+  return finishVisibleRecord(deps, ctx, original, id, includeDeleted)
+}
+
+async function resolveVisibleUniqueRecord(
+  deps: AppDeps,
+  ctx: ActorContext,
+  schema: LoadedSchema,
+  input: Extract<Lookup, { kind: 'unique' }>,
+  includeDeleted: boolean,
+): Promise<{ record: QueryRecord; redirectedFrom?: string }> {
+  const objectType = activeObjectType(schema, input.objectType)
+  const attribute = activeAttribute(schema, objectType, input.matchAttribute)
+  if (!attribute.isUnique) {
+    invalid('/match_attribute', 'Match attribute must be unique')
+  }
+  const values = parsedUniqueValues(attribute, input.value)
+  if (values.length === 1) {
+    const singleValue = values[0]
+    if (singleValue === undefined) throw new ServiceError(ErrorCode.NOT_FOUND, 'Record not found')
+    const normalizedHash = keyHash(normalizedAttributeValue(attribute, singleValue))
+    const original = await deps.db.record.findFirst({
+      where: {
+        ...visibleWhere(ctx),
+        uniqueKeys: {
+          some: {
+            organizationId: ctx.tenant.organizationId,
+            teamId: ctx.tenant.teamId,
+            attributeId: attribute.id,
+            normalizedHash,
+          },
+        },
+      },
+      select: RECORD_READ_SELECT,
+    })
+    if (original === null) throw new ServiceError(ErrorCode.NOT_FOUND, 'Record not found')
+    return finishVisibleRecord(deps, ctx, original, original.id, includeDeleted)
+  }
+  const recordIds = await Promise.all(values.map(async (value) => findUniqueRecord(
+    deps.db, ctx.tenant, attribute.id, keyHash(normalizedAttributeValue(attribute, value)),
+  )))
+  const first = recordIds[0]
+  if (first === undefined || first === null) throw new ServiceError(ErrorCode.NOT_FOUND, 'Record not found')
+  const others = [...new Set(recordIds.slice(1).filter((id): id is string => id !== null && id !== first))]
+  if (others.length > 0) {
+    const candidates = [first, ...others].sort()
+    const visible = await findVisibleLiveRecords(deps.db, ctx, candidates)
+    // The lookup happens before policy. Never include a candidate id unless visibility admits all
+    // candidates; otherwise the collision itself becomes an existence oracle.
+    if (visible.length !== candidates.length) {
+      throw new ServiceError(ErrorCode.DUPLICATE_FOUND, 'Multiple records match supplied values')
+    }
+    throw new ServiceError(ErrorCode.DUPLICATE_FOUND, 'Multiple records match supplied values', {
+      record_ids: candidates,
+    })
+  }
+  return visibleRecord(deps, ctx, first, includeDeleted)
+}
+
+async function finishVisibleRecord(
+  deps: AppDeps,
+  ctx: ActorContext,
+  original: {
+    id: string; objectTypeId: string; data: unknown; displayName: string
+    ownerType: QueryRecord['ownerType']; ownerId: string | null
+    visibility: QueryRecord['visibility']; createdOnBehalfOf: string | null; origin: string | null
+    version: number; lastActivityAt: Date | null; createdAt: Date; updatedAt: Date; deletedAt: Date | null
+    mergedIntoId: string | null; erasedAt: Date | null
+  },
+  requestedId: string,
+  includeDeleted: boolean,
+): Promise<{ record: QueryRecord; redirectedFrom?: string }> {
   if (original.mergedIntoId === null) {
     if (original.erasedAt !== null) throw new ServiceError(ErrorCode.ERASED, 'Record has been erased')
     if (!includeDeleted && original.deletedAt !== null) {
@@ -228,37 +316,7 @@ async function visibleRecord(
       redirect_to: survivor.id,
     })
   }
-  return { record: asQueryRecord(survivor), redirectedFrom: id }
-}
-
-async function resolveUnique(
-  deps: AppDeps, ctx: ActorContext, schema: LoadedSchema, input: Extract<Lookup, { kind: 'unique' }>,
-): Promise<string> {
-  const objectType = activeObjectType(schema, input.objectType)
-  const attribute = activeAttribute(schema, objectType, input.matchAttribute)
-  if (!attribute.isUnique) {
-    invalid('/match_attribute', 'Match attribute must be unique')
-  }
-  const values = parsedUniqueValues(attribute, input.value)
-  const recordIds = await Promise.all(values.map(async (value) => findUniqueRecord(
-    deps.db, ctx.tenant, attribute.id, keyHash(normalizedAttributeValue(attribute, value)),
-  )))
-  const first = recordIds[0]
-  if (first === undefined || first === null) throw new ServiceError(ErrorCode.NOT_FOUND, 'Record not found')
-  const others = [...new Set(recordIds.slice(1).filter((id): id is string => id !== null && id !== first))]
-  if (others.length > 0) {
-    const candidates = [first, ...others].sort()
-    const visible = await findVisibleLiveRecords(deps.db, ctx, candidates)
-    // The lookup happens before policy. Never include a candidate id unless visibility admits all
-    // candidates; otherwise the collision itself becomes an existence oracle.
-    if (visible.length !== candidates.length) {
-      throw new ServiceError(ErrorCode.DUPLICATE_FOUND, 'Multiple records match supplied values')
-    }
-    throw new ServiceError(ErrorCode.DUPLICATE_FOUND, 'Multiple records match supplied values', {
-      record_ids: candidates,
-    })
-  }
-  return first
+  return { record: asQueryRecord(survivor), redirectedFrom: requestedId }
 }
 
 function redactedLinkData(
@@ -279,7 +337,9 @@ function redactedLinkData(
   }
   const scopes = [...recordScopes(ctx, primary), ...recordScopes(ctx, related)]
   const output: Record<string, unknown> = {}
-  for (const spec of AttributeSpec.array().parse(relation.edgeAttributes)) {
+  const edgeSpecs = schema.parsedEdgeAttributesByRelationId.get(relation.id)
+    ?? AttributeSpec.array().parse(relation.edgeAttributes)
+  for (const spec of edgeSpecs) {
     if (!Object.hasOwn(data, spec.slug)) continue
     const decision = evaluator.evaluate({
       resourceType: 'attribute', action: 'view', scopes, sensitivity: spec.sensitivity,
@@ -350,8 +410,7 @@ export async function getRecord(
         loadRequestSchema(deps, ctx),
         loadPolicyEvaluator(deps.db, ctx, viewRequests),
       ])
-      const recordId = await resolveUnique(deps, ctx, schema, target)
-      resolved = await visibleRecord(deps, ctx, recordId, input.includeDeleted === true)
+      resolved = await resolveVisibleUniqueRecord(deps, ctx, schema, target, input.includeDeleted === true)
     }
     const primary = resolved.record
     const objectType = schema.objectTypesById.get(primary.objectTypeId)
@@ -402,7 +461,7 @@ export async function getRecord(
     })).items
     if (input.includeLinks !== true) return { record, ...(timeline === undefined ? {} : { timeline }) }
     const relatedById = new Map(permittedRelated.map((item) => [item.id, item]))
-    const summaries = new Map<string, Pick<RecordOut, 'id' | 'object_type' | 'display_name'>>(permittedRelated.map((item) => {
+    const summaries = new Map<string, RelatedSummary>(permittedRelated.map((item) => {
       const redacted = redactForActor(ctx, schema, item, matrix)
       return [item.id, { id: redacted.id, object_type: redacted.object_type, display_name: redacted.display_name }]
     }))

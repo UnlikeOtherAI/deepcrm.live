@@ -54,5 +54,5 @@ export async function recordContactPointWrite(
   }) : null
   await syncContactPoints(tx, ctx, objectType, recordId, { before, after }, {
     source: source?.success === true ? source.data : null, confirmed: true,
-  })
+  }, result.created)
 }

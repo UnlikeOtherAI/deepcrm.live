@@ -4,10 +4,10 @@ import { submitIntake } from '../../services/intake.js'
 import { decideProposal } from '../../services/proposal-decide.js'
 import { listProposals } from '../../services/proposals.js'
 import { defineStaticTool, type StaticToolRegistry } from './register.js'
-import { ok } from './result.js'
+import { okJson } from './result.js'
 
 function jsonResult(value: Record<string, unknown>) {
-  return ok(value, JSON.stringify(value))
+  return okJson(value)
 }
 
 export function registerIntakeTools(registry: StaticToolRegistry): void {

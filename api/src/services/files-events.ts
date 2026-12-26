@@ -12,7 +12,11 @@ import {
 import { loadSchema } from '@deepcrm/schema-engine'
 
 import type { AppDeps } from '../deps.js'
-import { checkPolicy, type PolicyRequest } from './policy.js'
+import {
+  batchAllowedRecordIds,
+  filterVisibleFileLinkRows,
+  requireRecordView,
+} from './files-events-access.js'
 import { recordBoundary } from './record-boundary.js'
 import { requireSchemaDefine, requireSchemaView } from './schema.js'
 import { requireVisibleRecord } from './record-visibility.js'
@@ -114,48 +118,40 @@ async function audit(
   })
 }
 
-function visibleRecordRequest(ctx: ActorContext, record: { id: string; objectTypeId: string }): PolicyRequest {
-  return {
-    resourceType: 'record',
-    action: 'view',
-    scopes: [
-      { scope: 'team', id: ctx.tenant.teamId },
-      { scope: 'object_type', id: record.objectTypeId },
-      { scope: 'record', id: record.id },
-    ],
-  }
-}
-
-async function requireRecordView(deps: AppDeps, ctx: ActorContext, recordId: string): Promise<void> {
-  const record = await requireVisibleRecord(deps.db, ctx, recordId)
-  const decision = await checkPolicy(deps.db, ctx, visibleRecordRequest(ctx, record))
-  if (!decision.allowed || decision.requiresApproval) {
-    throw new ServiceError(
-      decision.requiresApproval ? ErrorCode.APPROVAL_REQUIRED : ErrorCode.POLICY_DENIED,
-      'Record access is not permitted',
-    )
-  }
+function asJsonObject(value: unknown): Record<string, unknown> {
+  return isObject(value) ? value : {}
 }
 
 function presentFile(row: {
   id: string; provider: string; providerKey: string; filename: string; mimeType: string
   sizeBytes: bigint; checksumSha256: string | null; metadata: unknown; createdAt: Date
-}) {
-  return FileObjectDetail.parse({
-    id: row.id, provider: row.provider, provider_key: row.providerKey,
-    filename: row.filename, mime_type: row.mimeType, size_bytes: row.sizeBytes.toString(),
-    checksum_sha256: row.checksumSha256, metadata: row.metadata, created_at: row.createdAt.toISOString(),
-  })
+}): ReturnType<typeof FileObjectDetail.parse> {
+  return {
+    id: row.id,
+    provider: row.provider,
+    provider_key: row.providerKey,
+    filename: row.filename,
+    mime_type: row.mimeType,
+    size_bytes: row.sizeBytes.toString(),
+    checksum_sha256: row.checksumSha256,
+    metadata: asJsonObject(row.metadata),
+    created_at: row.createdAt.toISOString(),
+  }
 }
 
 function presentLink(row: {
   id: string; fileId: string; targetType: 'record' | 'activity' | 'event'
   recordId: string | null; eventId: string | null; purpose: string; metadata: unknown
-}) {
-  return FileLinkDetail.parse({
-    id: row.id, file_id: row.fileId, target_type: row.targetType,
-    record_id: row.recordId, event_id: row.eventId, purpose: row.purpose, metadata: row.metadata,
-  })
+}): ReturnType<typeof FileLinkDetail.parse> {
+  return {
+    id: row.id,
+    file_id: row.fileId,
+    target_type: row.targetType,
+    record_id: row.recordId,
+    event_id: row.eventId,
+    purpose: row.purpose,
+    metadata: asJsonObject(row.metadata),
+  }
 }
 
 function parseSize(value: string): bigint {
@@ -221,22 +217,6 @@ async function visibleEvent(deps: AppDeps, ctx: ActorContext, eventId: string): 
   return row
 }
 
-async function isVisibleTarget(deps: AppDeps, ctx: ActorContext, row: {
-  recordId: string | null; eventId: string | null
-}): Promise<boolean> {
-  try {
-    if (row.recordId !== null) await requireRecordView(deps, ctx, row.recordId)
-    if (row.eventId !== null) await visibleEvent(deps, ctx, row.eventId)
-    return true
-  } catch (error) {
-    if (
-      error instanceof ServiceError &&
-      (error.code === ErrorCode.NOT_FOUND || error.code === ErrorCode.POLICY_DENIED)
-    ) return false
-    throw error
-  }
-}
-
 function target(input: LinkFileInput): { recordId: string | null; eventId: string | null } {
   if (input.targetType === 'event') {
     if (input.eventId === undefined || input.recordId !== undefined) {
@@ -290,15 +270,12 @@ export async function listFiles(deps: AppDeps, ctx: ActorContext, input: ListFil
     orderBy: { createdAt: 'desc' },
     take: limit,
   })
-  const visible = []
-  for (const row of rows) {
-    if (!await isVisibleTarget(deps, ctx, row)) continue
-    visible.push({
-      file: presentFile(row.file),
-      link: presentLink(row),
-      access: deps.fileAccess.mint({ tenant: ctx.tenant, file: row.file, now: deps.clock() }),
-    })
-  }
+  const visibleRows = await filterVisibleFileLinkRows(deps, ctx, rows)
+  const visible = visibleRows.map((row) => ({
+    file: presentFile(row.file),
+    link: presentLink(row),
+    access: deps.fileAccess.mint({ tenant: ctx.tenant, file: row.file, now: deps.clock() }),
+  }))
   return { files: visible }
 }
 
@@ -408,13 +385,18 @@ async function eventRows(deps: AppDeps, ctx: ActorContext, input: EventsQueryInp
   })
 }
 
-function presentEvent(row: EventRow) {
-  return EventDetail.parse({
-    id: row.id, event_type: row.eventType.slug, source: row.source, external_id: row.externalId,
-    occurred_at: row.occurredAt.toISOString(), subject_record_id: row.subjectRecordId,
+function presentEvent(row: EventRow): ReturnType<typeof EventDetail.parse> {
+  return {
+    id: row.id,
+    event_type: row.eventType.slug,
+    source: row.source,
+    external_id: row.externalId,
+    occurred_at: row.occurredAt.toISOString(),
+    subject_record_id: row.subjectRecordId,
     actor: row.actorType === null || row.actorId === null ? null : { type: row.actorType, id: row.actorId },
-    properties: row.properties, correction_of_event_id: row.correctionOfEventId,
-  })
+    properties: asJsonObject(row.properties),
+    correction_of_event_id: row.correctionOfEventId,
+  }
 }
 
 export async function ingestEvent(
@@ -478,9 +460,11 @@ export async function queryEvents(deps: AppDeps, ctx: ActorContext, input: Event
     : new Date(String(deps.queryCursor.open(input.cursor, eventCursor(input, ctx)).values[0]?.value))
   const rows = await eventRows(deps, ctx, input, after)
   const page = rows.slice(0, limit)
+  const subjectIds = page.flatMap((row) => (row.subjectRecordId === null ? [] : [row.subjectRecordId]))
+  const allowedRecords = await batchAllowedRecordIds(deps, ctx, subjectIds)
   const visible = []
   for (const row of page) {
-    if (!await isVisibleTarget(deps, ctx, { recordId: row.subjectRecordId, eventId: null })) continue
+    if (row.subjectRecordId !== null && !allowedRecords.has(row.subjectRecordId)) continue
     visible.push(presentEvent(row))
   }
   const last = page.at(-1)

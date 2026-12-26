@@ -1,9 +1,22 @@
+import { createHash } from 'node:crypto'
 import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from 'jose'
 import { z } from 'zod'
 
 const MAX_TOKEN_TTL_SECONDS = 300
 const MAX_ACT_CHAIN_DEPTH = 16
+const DELEGATION_CACHE_MAX_ENTRIES = 1_024
+const DELEGATION_CACHE_WALL_TTL_MS = 30_000
 const remoteJwksByUrl = new Map<string, JWTVerifyGetKey>()
+
+type CachedDelegation = {
+  claims: UoaDelegation
+  issuer: string
+  audience: string
+  nbf: number | undefined
+  wallVerifiedAtMs: number
+}
+
+const verifiedDelegationsByJwks = new WeakMap<JWTVerifyGetKey, Map<string, CachedDelegation>>()
 
 export type ActorClaim = {
   sub: string
@@ -62,10 +75,10 @@ export type UoaDelegationOptions = {
 function resolveJwks(options: UoaDelegationOptions): JWTVerifyGetKey {
   if (options.jwks !== undefined) return options.jwks
   if (options.jwksUrl === undefined) throw new Error('A UOA JWKS resolver or URL is required')
-  const url = new URL(options.jwksUrl).href
+  const url = options.jwksUrl instanceof URL ? options.jwksUrl.href : new URL(options.jwksUrl).href
   const existing = remoteJwksByUrl.get(url)
   if (existing !== undefined) return existing
-  const created = createRemoteJWKSet(new URL(url))
+  const created = createRemoteJWKSet(options.jwksUrl instanceof URL ? options.jwksUrl : new URL(url))
   remoteJwksByUrl.set(url, created)
   return created
 }
@@ -74,11 +87,63 @@ function enforceLifetime(iat: number, exp: number): void {
   if (exp <= iat || exp - iat > MAX_TOKEN_TTL_SECONDS) throw new Error('Delegation lifetime exceeds 300 seconds')
 }
 
+function tokenCacheKey(token: string): string {
+  return createHash('sha256').update(token, 'utf8').digest('hex')
+}
+
+function readCachedDelegation(
+  jwks: JWTVerifyGetKey,
+  cacheKey: string,
+  options: UoaDelegationOptions,
+  nowSec: number,
+  wallNowMs: number,
+): UoaDelegation | undefined {
+  const bucket = verifiedDelegationsByJwks.get(jwks)
+  if (bucket === undefined) return undefined
+  const entry = bucket.get(cacheKey)
+  if (entry === undefined) return undefined
+  if (wallNowMs - entry.wallVerifiedAtMs >= DELEGATION_CACHE_WALL_TTL_MS) {
+    bucket.delete(cacheKey)
+    return undefined
+  }
+  if (entry.issuer !== options.issuer || entry.audience !== options.audience) return undefined
+  if (nowSec >= entry.claims.exp || entry.claims.iat > nowSec) return undefined
+  if (entry.nbf !== undefined && nowSec < entry.nbf) return undefined
+  bucket.delete(cacheKey)
+  bucket.set(cacheKey, entry)
+  return entry.claims
+}
+
+function writeCachedDelegation(
+  jwks: JWTVerifyGetKey,
+  cacheKey: string,
+  entry: CachedDelegation,
+): void {
+  let bucket = verifiedDelegationsByJwks.get(jwks)
+  if (bucket === undefined) {
+    bucket = new Map()
+    verifiedDelegationsByJwks.set(jwks, bucket)
+  }
+  bucket.delete(cacheKey)
+  bucket.set(cacheKey, entry)
+  if (bucket.size > DELEGATION_CACHE_MAX_ENTRIES) {
+    const oldest = bucket.keys().next().value
+    if (oldest !== undefined) bucket.delete(oldest)
+  }
+}
+
 export async function verifyUoaDelegation(
   token: string,
   options: UoaDelegationOptions,
 ): Promise<UoaDelegation> {
-  const verified = await jwtVerify(token, resolveJwks(options), {
+  const jwks = resolveJwks(options)
+  const nowSec = Math.floor(options.now.getTime() / 1000)
+  const wallNowMs = Date.now()
+  const cacheKey = tokenCacheKey(token)
+  const cached = readCachedDelegation(jwks, cacheKey, options, nowSec, wallNowMs)
+  if (cached !== undefined) return cached
+
+  const verified = await jwtVerify(token, jwks, {
     algorithms: ['RS256'],
     issuer: options.issuer,
     audience: options.audience,
@@ -86,9 +151,17 @@ export async function verifyUoaDelegation(
   })
   const claims = DelegationClaimsSchema.parse(verified.payload)
   enforceLifetime(claims.iat, claims.exp)
-  if (claims.iat > Math.floor(options.now.getTime() / 1000)) throw new Error('Delegation issued in the future')
+  if (claims.iat > nowSec) throw new Error('Delegation issued in the future')
   if (claims.active.orgId !== claims.org.org_id) throw new Error('Active organisation does not match delegation')
   if (!claims.scope.split(/\s+/u).includes('ai.invoke')) throw new Error('Delegation lacks ai.invoke scope')
+  const nbf = typeof verified.payload.nbf === 'number' ? verified.payload.nbf : undefined
+  writeCachedDelegation(jwks, cacheKey, {
+    claims,
+    issuer: options.issuer,
+    audience: options.audience,
+    nbf,
+    wallVerifiedAtMs: wallNowMs,
+  })
   return claims
 }
 

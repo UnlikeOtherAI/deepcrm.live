@@ -45,6 +45,7 @@ function payloadJson(value: z.infer<typeof GrantPayload>): Buffer {
 }
 
 export function createFileAccessService(publicUrl: string, secretBox: SecretBox): FileAccessService {
+  const accessBase = new URL('/files/access/', publicUrl).href
   return {
     mint(input) {
       const expiresAt = new Date(input.now.getTime() + FILE_ACCESS_TTL_MS)
@@ -55,9 +56,10 @@ export function createFileAccessService(publicUrl: string, secretBox: SecretBox)
         team_id: input.tenant.teamId,
         exp,
       }), FILE_ACCESS_PURPOSE, additionalData(input.file.id))
-      const url = new URL(`/files/access/${input.file.id}`, publicUrl)
-      url.searchParams.set('token', token)
-      return { url: url.toString(), expires_at: expiresAt.toISOString() }
+      return {
+        url: `${accessBase}${encodeURIComponent(input.file.id)}?token=${token}`,
+        expires_at: expiresAt.toISOString(),
+      }
     },
     open(fileId, token, now) {
       try {

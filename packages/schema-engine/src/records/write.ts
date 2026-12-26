@@ -17,7 +17,7 @@ import {
   findUniqueRecord, keyHash, normalizedAttributeValue, syncUniqueKeys, uniqueKeysChanged,
 } from './unique-keys.js'
 import { validateRecordData } from './validate.js'
-import type { QueryPolicyHints } from './visibility.js'
+import { canSee, type QueryPolicyHints } from './visibility.js'
 import type { LinkIntent } from './types.js'
 import { linkRecords } from '../links/mutate.js'
 import type { ResolvedLinkOperation } from '../links/types.js'
@@ -48,28 +48,14 @@ export type AssertResolvedActionHandler = (resolution: AssertResolvedAction) => 
 
 type Data = Record<string, JsonValue>
 type StoredRecordRow = {
-  id: string
-  objectTypeId: string
-  version: number
-  data: unknown
-  displayName: string
-  ownerType: 'human' | 'agent' | 'system' | null
-  ownerId: string | null
-  visibility: 'team' | 'users' | 'private'
-  createdOnBehalfOf: string | null
-  origin: string | null
-  lastActivityAt: Date | null
-  createdAt: Date
-  updatedAt: Date
-  deletedAt: Date | null
+  id: string; objectTypeId: string; version: number; data: unknown; displayName: string
+  ownerType: 'human' | 'agent' | 'system' | null; ownerId: string | null
+  visibility: 'team' | 'users' | 'private'; createdOnBehalfOf: string | null; origin: string | null
+  lastActivityAt: Date | null; createdAt: Date; updatedAt: Date; deletedAt: Date | null
 }
 export type RecordWriteResult = {
-  record: Omit<StoredRecordRow, 'data'> & { data: Data }
-  created: boolean
-  changed: boolean
-  changes: readonly ChangeIntent[]
-  sequences: readonly number[]
-  touchedRecordIds: readonly string[]
+  record: Omit<StoredRecordRow, 'data'> & { data: Data }; created: boolean; changed: boolean
+  changes: readonly ChangeIntent[]; sequences: readonly number[]; touchedRecordIds: readonly string[]
   duplicates: readonly MatchCandidateFact[]
 }
 
@@ -86,13 +72,9 @@ export type CreateRecordInput = {
 export type UpdateRecordInput = {
   recordId: string; data: Record<string, unknown>; links?: readonly InlineLinkInput[];
   inlineLinkAuthorizer?: InlineLinkAuthorizer; expectedVersion?: number; reason?: string;
-  policyHints?: QueryPolicyHints; writeGuard?: WriteGuardPolicy
-  /**
-   * `waived` only for a write of the three system consent attributes
-   * (schema-engine §4d′): they carry their own provenance in
-   * `marketing_consent_source`, so the team's `require_origin` does not
-   * apply. Rejected origins still do.
-   */
+  policyHints?: QueryPolicyHints; writeGuard?: WriteGuardPolicy; requireVisible?: boolean;
+  authorizeLoadedRecord?: (record: { id: string; objectTypeId: string }) => Promise<void>;
+  /** `waived` only for the three system consent attributes (schema-engine §4d′). */
   originRequirement?: 'waived'
 } & RecordMetadata
 export type AssertRecordInput = CreateRecordInput & { matchAttribute: string; expectedVersion?: number }
@@ -111,12 +93,12 @@ function data(value: unknown): Data {
   return parsed
 }
 
-function output(record: StoredRecordRow): RecordWriteResult['record'] {
+function output(record: StoredRecordRow, canonicalData?: Data): RecordWriteResult['record'] {
   return {
     id: record.id,
     objectTypeId: record.objectTypeId,
     version: record.version,
-    data: data(record.data),
+    data: canonicalData ?? data(record.data),
     displayName: record.displayName,
     ownerType: record.ownerType,
     ownerId: record.ownerId,
@@ -131,11 +113,26 @@ function output(record: StoredRecordRow): RecordWriteResult['record'] {
 }
 
 async function activeRecord(
-  tx: RecordTx, ctx: ActorContext, recordId: string, skipLock = false,
+  tx: RecordTx, ctx: ActorContext, recordId: string, skipLock = false, requireVisible = false,
 ) {
   if (!skipLock) await lockRecords(tx, ctx.tenant.teamId, [recordId])
   const record = await tx.record.findFirst({ where: { ...tenantWhere(ctx.tenant), id: recordId } })
   if (record === null) throw new ServiceError(ErrorCode.NOT_FOUND, 'Record not found')
+  if (requireVisible) {
+    const userId = ctx.onBehalfOf?.uoaUserId ?? null
+    const grants = record.visibility === 'users' && userId !== null && record.createdOnBehalfOf !== userId
+      ? await tx.recordVisibilityGrant.findMany({
+        where: { recordId: record.id, uoaUserId: userId },
+        select: { uoaUserId: true },
+      })
+      : []
+    const visible = canSee(ctx, {
+      visibility: record.visibility,
+      createdOnBehalfOf: record.createdOnBehalfOf,
+      visibilityGrants: grants,
+    })
+    if (!visible) throw new ServiceError(ErrorCode.NOT_FOUND, 'Record not found')
+  }
   if (record.mergedIntoId !== null) throw new ServiceError(ErrorCode.MERGED, 'Record has been merged', { redirect_to: record.mergedIntoId })
   if (record.deletedAt !== null) throw new ServiceError(ErrorCode.NOT_FOUND, 'Record not found')
   return record
@@ -155,12 +152,13 @@ async function finish(
   created: boolean,
   linkResult: LinkWriteResult = { changes: [], touchedRecordIds: [] },
   reason: string | undefined = undefined,
+  canonicalData: Data | undefined = undefined,
 ): Promise<RecordWriteResult> {
   const allChanges = [...changes, ...linkResult.changes]
     .map((change) => ({ ...change, reason: reason ?? change.reason }))
   const sequences = await writeChanges(tx, ctx, allChanges)
   return {
-    record: output(record), created, changed: true, changes: allChanges, sequences,
+    record: output(record, canonicalData), created, changed: true, changes: allChanges, sequences,
     touchedRecordIds: [...new Set([record.id, ...linkResult.touchedRecordIds])].sort(),
     duplicates: [],
   }
@@ -174,17 +172,20 @@ async function matchingDuplicates(
   recordId: string,
   preloadedSource?: FinalMatchingRecord,
   policyHints?: QueryPolicyHints,
+  skipActiveBlockingRules = false,
 ): Promise<readonly MatchCandidateFact[]> {
   if ((schema.matchingRulesByObjectTypeId.get(objectTypeId)?.length ?? 0) === 0) return []
   const candidates = await findMatches(tx, ctx.tenant, ctx, schema, { objectTypeId, recordId }, {
     preloadedSource,
     policyHints,
+    skipActiveBlockingRules,
   })
   return candidates.filter((candidate) => candidate.recordId !== recordId)
 }
 
 type PreparedCreate = {
   record: StoredRecordRow
+  canonicalData: Data
   changes: ChangeIntent[]
   links: LinkWriteResult
   preloadedSource?: FinalMatchingRecord
@@ -225,7 +226,7 @@ async function prepareCreate(
   const validated = validateRecordData(schema, objectType, {}, input.data, 'create')
   const hasLinks = validated.linkOps.length > 0 || (input.links?.length ?? 0) > 0
   if (hasLinks && !alreadyLockedTopology) await lockLinkTopology(tx, ctx.tenant.teamId)
-  const validatedData = data(validated.data)
+  const validatedData = validated.data
   const displayName = computeDisplayName(schema, objectType, validatedData)
   const record = await tx.record.create({
     data: {
@@ -265,17 +266,25 @@ async function prepareCreate(
     ? await tx.record.findFirst({ where: { ...tenantWhere(ctx.tenant), id: record.id } })
     : record
   if (current === null) throw new ServiceError(ErrorCode.NOT_FOUND, 'Record not found')
-  return { record: current, changes: createChanges(validatedData, record.id), links, preloadedSource }
+  return {
+    record: current,
+    canonicalData: validatedData,
+    changes: createChanges(validatedData, record.id),
+    links,
+    preloadedSource,
+  }
 }
 
 export async function createRecord(
   tx: RecordTx, ctx: ActorContext, schema: LoadedSchema, input: CreateRecordInput, linkWriter: LinkWriter,
 ): Promise<RecordWriteResult> {
   const prepared = await prepareCreate(tx, ctx, schema, input, linkWriter, false)
-  const result = await finish(tx, ctx, prepared.record, prepared.changes, true, prepared.links, input.reason)
+  const result = await finish(
+    tx, ctx, prepared.record, prepared.changes, true, prepared.links, input.reason, prepared.canonicalData,
+  )
   const duplicates = await matchingDuplicates(
     tx, ctx, schema, prepared.record.objectTypeId, prepared.record.id,
-    prepared.preloadedSource, input.policyHints,
+    prepared.preloadedSource, input.policyHints, true,
   )
   return { ...result, duplicates }
 }
@@ -292,20 +301,23 @@ async function updateRecordInternal(
   } else {
     await lockTopologySharedAndRecords(tx, ctx.tenant.teamId, [input.recordId])
   }
-  const record = await activeRecord(tx, ctx, input.recordId, true)
+  const record = await activeRecord(tx, ctx, input.recordId, true, input.requireVisible === true)
+  if (input.authorizeLoadedRecord !== undefined) {
+    await input.authorizeLoadedRecord({ id: record.id, objectTypeId: record.objectTypeId })
+  }
   version(record, input.expectedVersion)
   const objectType = schema.objectTypesById.get(record.objectTypeId)
   if (objectType === undefined) throw new ServiceError(ErrorCode.SCHEMA_CONFLICT, 'Schema metadata is inconsistent')
   await enforceWriteGuard(tx, ctx, input, record, input.originRequirement !== 'waived', input.writeGuard)
   const before = data(record.data)
-  const validated = validateRecordData(schema, objectType, before, input.data, 'update')
-  const validatedData = data(validated.data)
+  const validated = validateRecordData(schema, objectType, before, input.data, 'update', true)
+  const validatedData = validated.data
   const metadata = await planRecordMetadata(tx, record, input)
   const changes = [...diffChanges(before, validatedData, record.id, record.version + 1), ...metadata.changes]
   const hasLinks = validated.linkOps.length > 0 || (input.links?.length ?? 0) > 0
   if (changes.length === 0 && !hasLinks) {
     const result: RecordWriteResult = {
-      record: output(record), created: false, changed: false, changes: [], sequences: [], touchedRecordIds: [],
+      record: output(record, before), created: false, changed: false, changes: [], sequences: [], touchedRecordIds: [],
       duplicates: [],
     }
     if (!includeDuplicates) return result
@@ -354,7 +366,7 @@ async function updateRecordInternal(
     await tx.$executeRaw`ROLLBACK TO SAVEPOINT record_update`
     await tx.$executeRaw`RELEASE SAVEPOINT record_update`
     const result: RecordWriteResult = {
-      record: output(record), created: false, changed: false, changes: [], sequences: [], touchedRecordIds: [],
+      record: output(record, before), created: false, changed: false, changes: [], sequences: [], touchedRecordIds: [],
       duplicates: [],
     }
     if (!includeDuplicates) return result
@@ -382,7 +394,9 @@ async function updateRecordInternal(
     ? await tx.record.findFirst({ where: { ...tenantWhere(ctx.tenant), id: record.id } })
     : updated
   if (current === null) throw new ServiceError(ErrorCode.NOT_FOUND, 'Record not found')
-  const result = await finish(tx, ctx, current, changes, false, links, input.reason)
+  const result = await finish(
+    tx, ctx, current, changes, false, links, input.reason, hasLinks ? undefined : validatedData,
+  )
   const duplicates = includeDuplicates
     ? await matchingDuplicates(
       tx, ctx, schema, objectType.id, record.id, preloadedUpdated, input.policyHints,
@@ -447,28 +461,22 @@ export async function assertRecord(
   }
   if (existingId !== null) {
     await onResolved({ action: 'edit', objectTypeId: objectType.id, recordId: existingId })
-    return updateRecordInternal(
-      tx,
-      ctx,
-      schema,
-      {
-        recordId: existingId, data: input.data, links: input.links, inlineLinkAuthorizer: input.inlineLinkAuthorizer,
-        owner: input.owner, visibility: input.visibility, visibleTo: input.visibleTo, origin: input.origin,
-        expectedVersion: input.expectedVersion, reason: input.reason,
-        policyHints: input.policyHints, writeGuard: input.writeGuard,
-      },
-      linkWriter,
-      true,
-      true,
-    )
+    return updateRecordInternal(tx, ctx, schema, {
+      recordId: existingId, data: input.data, links: input.links, inlineLinkAuthorizer: input.inlineLinkAuthorizer,
+      owner: input.owner, visibility: input.visibility, visibleTo: input.visibleTo, origin: input.origin,
+      expectedVersion: input.expectedVersion, reason: input.reason,
+      policyHints: input.policyHints, writeGuard: input.writeGuard,
+    }, linkWriter, true, true)
   }
   await onResolved({ action: 'create', objectTypeId: objectType.id, recordId: null })
   await tx.$executeRaw`SAVEPOINT assert_create`
   try {
     const prepared = await prepareCreate(tx, ctx, schema, input, linkWriter, true)
-    const created = await finish(tx, ctx, prepared.record, prepared.changes, true, prepared.links, input.reason)
+    const created = await finish(
+      tx, ctx, prepared.record, prepared.changes, true, prepared.links, input.reason, prepared.canonicalData,
+    )
     const duplicates = await matchingDuplicates(
-      tx, ctx, schema, objectType.id, prepared.record.id, prepared.preloadedSource, input.policyHints,
+      tx, ctx, schema, objectType.id, prepared.record.id, prepared.preloadedSource, input.policyHints, true,
     )
     await tx.$executeRaw`RELEASE SAVEPOINT assert_create`
     return { ...created, duplicates }
@@ -478,19 +486,11 @@ export async function assertRecord(
     const retriedId = await findUniqueRecord(tx, ctx.tenant, attribute.id, firstHash)
     if (retriedId === null) throw error
     await onResolved({ action: 'edit', objectTypeId: objectType.id, recordId: retriedId })
-    return updateRecordInternal(
-      tx,
-      ctx,
-      schema,
-      {
-        recordId: retriedId, data: input.data, links: input.links, inlineLinkAuthorizer: input.inlineLinkAuthorizer,
-        owner: input.owner, visibility: input.visibility, visibleTo: input.visibleTo, origin: input.origin,
-        expectedVersion: input.expectedVersion, reason: input.reason,
-        policyHints: input.policyHints, writeGuard: input.writeGuard,
-      },
-      linkWriter,
-      true,
-      true,
-    )
+    return updateRecordInternal(tx, ctx, schema, {
+      recordId: retriedId, data: input.data, links: input.links, inlineLinkAuthorizer: input.inlineLinkAuthorizer,
+      owner: input.owner, visibility: input.visibility, visibleTo: input.visibleTo, origin: input.origin,
+      expectedVersion: input.expectedVersion, reason: input.reason,
+      policyHints: input.policyHints, writeGuard: input.writeGuard,
+    }, linkWriter, true, true)
   }
 }

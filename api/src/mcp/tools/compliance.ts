@@ -17,10 +17,10 @@ import {
 import { eraseCrmRecord } from '../../services/erasure.js'
 import { withStaticApproval } from './approval.js'
 import { defineStaticTool, type StaticToolRegistry } from './register.js'
-import { ok } from './result.js'
+import { okJson } from './result.js'
 
 function jsonResult(value: Record<string, unknown>) {
-  return ok(value, JSON.stringify(value))
+  return okJson(value)
 }
 
 export function registerComplianceTools(registry: StaticToolRegistry): void {

@@ -49,16 +49,31 @@ export async function syncContactPoints(
   tx: ContactPointTx, ctx: ActorContext, objectType: LoadedObjectType, recordId: string,
   change: { before: Readonly<Record<string, JsonValue>>; after: Readonly<Record<string, JsonValue>> },
   provenance: ContactProvenance,
+  isNewRecord = false,
 ): Promise<void> {
+  const actor = actorColumns(ctx)
+  const newRows: Prisma.RecordContactPointCreateManyInput[] = []
   for (const attribute of contactAttributes(objectType)) {
-    const before = new Map(contactItems(attribute, change.before[attribute.slug])
-      .map((item) => { const key = contactKey(attribute, item); return [key.hash, key.value] as const }))
+    const before = isNewRecord
+      ? new Map<string, string>()
+      : new Map(contactItems(attribute, change.before[attribute.slug])
+        .map((item) => { const key = contactKey(attribute, item); return [key.hash, key.value] as const }))
     const after = new Map(contactItems(attribute, change.after[attribute.slug])
       .map((item) => { const key = contactKey(attribute, item); return [key.hash, key.value] as const }))
+    if (isNewRecord) {
+      for (const [hash, value] of after) {
+        newRows.push({
+          ...tenantWhere(ctx.tenant), recordId, attributeId: attribute.id, value, valueHash: hash,
+          confirmed: provenance.confirmed, addedAt: ctx.now, addedByType: actor.type, addedById: actor.id,
+          addedOnBehalfOf: actor.onBehalfOf, sourceKind: provenance.source?.kind ?? null,
+          sourceId: provenance.source?.id ?? null, sourceName: provenance.source?.name ?? null,
+        })
+      }
+      continue
+    }
     for (const [hash, value] of after) {
       if (before.has(hash)) continue
       const where = { recordId_attributeId_valueHash: { recordId, attributeId: attribute.id, valueHash: hash } }
-      const actor = actorColumns(ctx)
       await tx.recordContactPoint.upsert({
         where,
         create: {
@@ -77,6 +92,9 @@ export async function syncContactPoints(
         ...tenantWhere(ctx.tenant), recordId, attributeId: attribute.id, valueHash: { in: removed }, archivedAt: null,
       },
     })
+  }
+  if (newRows.length > 0) {
+    await tx.recordContactPoint.createMany({ data: newRows, skipDuplicates: true })
   }
 }
 

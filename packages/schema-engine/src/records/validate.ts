@@ -1,12 +1,23 @@
 import { ErrorCode, ServiceError } from '@deepcrm/schemas'
+import type { z } from 'zod'
 
 import { attributeExample, getAttributeType } from '../attribute-types/index.js'
 import type { LoadedAttribute, LoadedObjectType, LoadedSchema } from '../schema/load.js'
-import { canonicalJson, canonicalJsonValue, type JsonValue } from './json.js'
+import { canonicalJson, canonicalJsonValue, canonicalJsonWithText, type JsonValue } from './json.js'
 import type { LinkIntent, ValidatedRecordData, ValidationIssue } from './types.js'
 
 const MAX_RECORD_DATA_BYTES = 256 * 1024
+const NON_ASCII = /[^\x00-\x7f]/
 const reservedVirtualSlugs = new Set(['id', 'created_at', 'updated_at', 'last_activity_at', 'display_name', 'owner'])
+const compiledValueSchemas = new WeakMap<LoadedAttribute, z.ZodType>()
+
+export function compiledAttributeValueSchema(attribute: LoadedAttribute): z.ZodType {
+  const cached = compiledValueSchemas.get(attribute)
+  if (cached !== undefined) return cached
+  const compiled = getAttributeType(attribute.type).valueSchema(attribute.config)
+  compiledValueSchemas.set(attribute, compiled)
+  return compiled
+}
 type Mode = 'create' | 'update'
 type Entry = readonly [string, unknown]
 type GuardVisibility = 'team' | 'users' | 'private'
@@ -119,12 +130,22 @@ function safeEntries(value: Record<string, unknown>, issues: ValidationIssue[]):
 
 function parse(attribute: LoadedAttribute, value: unknown, issues: ValidationIssue[]): JsonValue | undefined {
   try {
-    const result = getAttributeType(attribute.type).valueSchema(attribute.config).safeParse(value)
+    const result = compiledAttributeValueSchema(attribute).safeParse(value)
     if (!result.success) {
       invalid(issues, attribute)
       return undefined
     }
-    const serialized = JSON.stringify(result.data)
+    const parsed: unknown = result.data
+    if (parsed === null || typeof parsed === 'boolean') return parsed
+    if (typeof parsed === 'string') return NON_ASCII.test(parsed) ? parsed.normalize('NFC') : parsed
+    if (typeof parsed === 'number') {
+      if (!Number.isFinite(parsed)) {
+        invalid(issues, attribute)
+        return undefined
+      }
+      return Object.is(parsed, -0) ? 0 : parsed
+    }
+    const serialized = JSON.stringify(parsed)
     if (serialized === undefined) throw new ServiceError(ErrorCode.INTERNAL, 'Attribute result is not JSON')
     return canonicalJsonValue(JSON.parse(serialized))
   } catch {
@@ -253,17 +274,54 @@ function canonicalData(
   }
 }
 
+function canonicalDataWithText(
+  value: Record<string, unknown>,
+  issues: ValidationIssue[],
+): { data: Record<string, JsonValue>; text: string } | undefined {
+  try {
+    const result = canonicalJsonWithText(value)
+    if (result.value === null || Array.isArray(result.value) || typeof result.value !== 'object') {
+      issue(issues, '', 'Invalid record data')
+      return undefined
+    }
+    return { data: result.value, text: result.text }
+  } catch {
+    issue(issues, '', 'Invalid record data')
+    return undefined
+  }
+}
+
+function shallowCloneCanonicalRecord(value: Record<string, unknown>): Record<string, JsonValue> {
+  const copy: Record<string, JsonValue> = {}
+  for (const key in value) {
+    if (!Object.prototype.hasOwnProperty.call(value, key)) continue
+    const entry = value[key] as JsonValue
+    if (key === '__proto__') {
+      Object.defineProperty(copy, key, {
+        value: entry,
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      })
+    } else {
+      copy[key] = entry
+    }
+  }
+  return copy
+}
+
 function currentRecordData(
   schema: LoadedSchema,
   objectType: LoadedObjectType,
   currentData: Record<string, unknown>,
   issues: ValidationIssue[],
+  alreadyCanonical: boolean,
 ): Record<string, JsonValue> | undefined {
-  const data = canonicalData(currentData, issues)
+  const data = alreadyCanonical ? shallowCloneCanonicalRecord(currentData) : canonicalData(currentData, issues)
   if (data === undefined) return undefined
   const attributes = schema.attributesByObjectTypeId.get(objectType.id)
   const archived = schema.archivedAttributeSlugsByObjectTypeId.get(objectType.id)
-  for (const slug of Object.keys(data).sort()) {
+  for (const slug of Object.keys(data)) {
     if (archived?.has(slug) === true) continue
     const attribute = attributes?.get(slug)
     if (
@@ -282,11 +340,15 @@ export function validateRecordData(
   currentData: Record<string, unknown>,
   patch: Record<string, unknown>,
   mode: Mode,
+  currentDataCanonical = false,
 ): ValidatedRecordData {
   const issues: ValidationIssue[] = []
-  const data = mode === 'create' ? {} : currentRecordData(schema, objectType, currentData, issues)
+  const data = mode === 'create'
+    ? {}
+    : currentRecordData(schema, objectType, currentData, issues, currentDataCanonical)
   if (data === undefined || issues.length > 0) fail(issues)
-  const attributes = new Map(objectType.attributes.map((attribute) => [attribute.slug, attribute]))
+  const attributes = schema.attributesByObjectTypeId.get(objectType.id)
+    ?? new Map(objectType.attributes.map((attribute) => [attribute.slug, attribute]))
   const patchEntries = safeEntries(patch, issues)
   if (patchEntries === undefined || issues.length > 0) fail(issues)
   const values = new Map<string, unknown>(patchEntries)
@@ -310,7 +372,7 @@ export function validateRecordData(
   }
   for (const [slug, value] of [...values].sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)) {
     const attribute = attributes.get(slug)
-    if (attribute ===undefined || attribute.archivedAt !== null || virtual(attribute)) continue
+    if (attribute === undefined || attribute.archivedAt !== null || virtual(attribute)) continue
     if (attribute.type === 'record_reference') {
       const operation = reference(schema, objectType, attribute, value, issues)
       if (operation !== undefined) linkOps.push(operation)
@@ -328,14 +390,14 @@ export function validateRecordData(
     }
   }
   if (issues.length > 0) fail(issues)
-  const canonical = canonicalData(data, issues)
+  const canonical = canonicalDataWithText(data, issues)
   if (canonical === undefined) fail(issues)
-  if (Buffer.byteLength(canonicalJson(canonical), 'utf8') > MAX_RECORD_DATA_BYTES) {
+  if (Buffer.byteLength(canonical.text, 'utf8') > MAX_RECORD_DATA_BYTES) {
     issue(issues, '', 'Record data exceeds the maximum size')
     fail(issues)
   }
   linkOps.sort((left, right) => (
     left.attributeSlug < right.attributeSlug ? -1 : left.attributeSlug > right.attributeSlug ? 1 : 0
   ))
-  return { data: canonical, linkOps, issues: [] }
+  return { data: canonical.data, linkOps, issues: [] }
 }

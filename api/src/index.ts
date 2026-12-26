@@ -2,8 +2,8 @@ import { buildApp } from './app.js'
 import { createAppDeps, type AppDeps } from './deps.js'
 import { parseEnv } from './env.js'
 import type { JobHandler, WorkerDeps } from '@deepcrm/worker'
-import { createHandlers } from '@deepcrm/worker/dist/jobs/registry.js'
-import { scheduleRetention } from '@deepcrm/worker/dist/jobs/retention.js'
+import type { createHandlers as CreateHandlers } from '@deepcrm/worker/dist/jobs/registry.js'
+import type { scheduleRetention as ScheduleRetention } from '@deepcrm/worker/dist/jobs/retention.js'
 import { assertRecordWithIntegration } from './services/records.js'
 import { standardRecordWrite } from './services/record-write-integration.js'
 import { queryRecordsForExport } from './services/record-query.js'
@@ -42,7 +42,11 @@ function isWorkerModule(loaded: unknown): loaded is WorkerModule {
 
 async function startWorkerIfNeeded(deps: AppDeps, signal: AbortSignal): Promise<void> {
   if (env.DEEPCRM_PROCESS_MODE === 'api') return
-  const loaded: unknown = await import(WORKER_MODULE)
+  const [loaded, registryMod, retentionMod] = await Promise.all([
+    import(WORKER_MODULE) as Promise<unknown>,
+    import('@deepcrm/worker/dist/jobs/registry.js') as Promise<{ createHandlers: typeof CreateHandlers }>,
+    import('@deepcrm/worker/dist/jobs/retention.js') as Promise<{ scheduleRetention: typeof ScheduleRetention }>,
+  ])
   if (!isWorkerModule(loaded)) {
     throw new Error(
       `DEEPCRM_PROCESS_MODE=${env.DEEPCRM_PROCESS_MODE} requires ${WORKER_MODULE} to export startWorker`,
@@ -69,8 +73,8 @@ async function startWorkerIfNeeded(deps: AppDeps, signal: AbortSignal): Promise<
       ...(result.total === undefined ? {} : { total: result.total }),
     }
   }
-  await scheduleRetention(deps.db, deps.clock())
-  await loaded.startWorker(deps, createHandlers(
+  await retentionMod.scheduleRetention(deps.db, deps.clock())
+  await loaded.startWorker(deps, registryMod.createHandlers(
     recordAssert,
     deps.embedder,
     deps.secretBox,

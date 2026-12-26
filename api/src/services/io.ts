@@ -3,10 +3,9 @@ import {
   type ChangeKind,
   type Prisma,
 } from '@deepcrm/db'
-import {
-  loadSchema,
-  type LoadedObjectType,
-  type QueryRecord,
+import type {
+  LoadedObjectType,
+  QueryRecord,
 } from '@deepcrm/schema-engine'
 import {
   AttributeSpec,
@@ -22,6 +21,7 @@ import {
 } from '@deepcrm/schemas'
 
 import type { AppDeps } from '../deps.js'
+import { loadRequestSchema } from './context.js'
 import { loadPolicyEvaluator, type PolicyEvaluator, type PolicyRequest } from './policy.js'
 import { recordBoundary } from './record-boundary.js'
 import { asQueryRecord } from './record-read.js'
@@ -238,17 +238,6 @@ async function visibleRecords(
   return rows.map((row) => ({ ...asQueryRecord(row), mergedIntoId: row.mergedIntoId }))
 }
 
-function relationMetadata(rows: readonly {
-  id: string; slug: string; edgeAttributes: Prisma.JsonValue
-}[]): ReadonlyMap<string, RelationMetadata> {
-  return new Map(rows.map((row) => [row.id, {
-    slug: row.slug,
-    attributes: AttributeSpec.array().parse(row.edgeAttributes).map((attribute) => ({
-      slug: attribute.slug, sensitivity: attribute.sensitivity,
-    })),
-  }]))
-}
-
 function schemaObjectType(row: ChangeRow): string | null {
   if (!isObject(row.newValue)) return null
   const slug = row.newValue['object_type']
@@ -305,15 +294,8 @@ async function feed(
   ctx: ActorContext,
   input: NormalizedInput,
 ): Promise<ChangesSinceResult> {
-  const [schema, attributeRows, relationRows, evaluator] = await Promise.all([
-    loadSchema(deps.db, ctx.tenant),
-    deps.db.attribute.findMany({
-      where: tenantWhere(ctx.tenant),
-      select: { objectTypeId: true, slug: true, sensitivity: true },
-    }),
-    deps.db.relationType.findMany({
-      where: tenantWhere(ctx.tenant), select: { id: true, slug: true, edgeAttributes: true },
-    }),
+  const [schema, evaluator] = await Promise.all([
+    loadRequestSchema(deps, ctx),
     loadPolicyEvaluator(deps.db, ctx, [
       { resourceType: 'schema', action: 'view', scopes: [{ scope: 'team', id: ctx.tenant.teamId }] },
       { resourceType: 'record', action: 'view', scopes: [{ scope: 'team', id: ctx.tenant.teamId }] },
@@ -321,15 +303,23 @@ async function feed(
     ]),
   ])
   const attributes = new Map<string, CurrentAttribute>()
-  for (const attribute of attributeRows) {
-    if (attribute.objectTypeId === null) continue
-    attributes.set(`${attribute.objectTypeId}:${attribute.slug}`, {
-      objectTypeId: attribute.objectTypeId,
-      slug: attribute.slug,
-      sensitivity: attribute.sensitivity,
+  for (const [objectTypeId, bySlug] of schema.attributeSensitivityByObjectTypeId) {
+    for (const [slug, sensitivity] of bySlug) {
+      attributes.set(`${objectTypeId}:${slug}`, { objectTypeId, slug, sensitivity })
+    }
+  }
+  const relations = new Map<string, RelationMetadata>()
+  for (const relation of schema.allRelationTypesById.values()) {
+    const specs = schema.parsedEdgeAttributesByRelationId.get(relation.id)
+      ?? AttributeSpec.array().parse(relation.edgeAttributes)
+    relations.set(relation.id, {
+      slug: relation.slug,
+      attributes: specs.map((attribute) => ({
+        slug: attribute.slug,
+        sensitivity: attribute.sensitivity,
+      })),
     })
   }
-  const relations = relationMetadata(relationRows)
   const watchedRecords = input.recordIds === undefined ? []
     : await visibleRecords(deps, ctx, [...input.recordIds])
   const watchedObjectTypes = new Set(watchedRecords.flatMap((record) => {
@@ -409,7 +399,7 @@ async function normalize(
   if (input.objectTypes !== undefined) {
     const parsed = Slug.array().max(50).safeParse(input.objectTypes)
     if (!parsed.success) invalid('/object_types', 'Object types must be valid slugs')
-    const schema = await loadSchema(deps.db, ctx.tenant)
+    const schema = await loadRequestSchema(deps, ctx)
     const selected: LoadedObjectType[] = parsed.data.map((slug) => {
       const objectType = schema.objectTypesBySlug.get(slug)
       if (objectType === undefined) {

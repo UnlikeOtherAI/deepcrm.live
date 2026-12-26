@@ -4,17 +4,17 @@ import {
   type AuthenticationFailure,
   type AppRegistry,
 } from '@deepcrm/mcp-inbound'
-import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import { ServiceError, type ActorContext, type Principal } from '@deepcrm/schemas'
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import type { AppDeps } from '../deps.js'
 import type { Env } from '../env.js'
-import {
-  buildMcpServer, installTransportResultWrapper, renderToolsListSse,
-} from '../mcp/server.js'
+import { dispatchMcpHttp } from '../mcp/http-dispatch.js'
 import type { ToolExposure } from '../mcp/tools/register.js'
 import { buildActorContext, buildActorContextFromResolution } from '../services/context.js'
-import { resolveCachedDelegatedAndRecordSeen } from '../services/tenancy.js'
+import {
+  markPrincipalSeenLocally,
+  resolveCachedDelegatedAndRecordSeen,
+} from '../services/tenancy.js'
 import {
   consumeSeenRequestId,
   consumeSubjectRequestId,
@@ -65,19 +65,22 @@ class ProvisioningRateLimiter {
   }
 }
 
-function registry(env: Env): AppRegistry {
-  return parseAppRegistry(env.DEEPCRM_APPS ?? '{}')
+type StaticMcpConfig = {
+  apps: AppRegistry
+  limiter: ProvisioningRateLimiter
+  uoaIssuer: string
+  uoaJwksUrl: URL
+  wwwAuthenticate: string
 }
 
 function uoaIssuer(baseUrl: string): string {
   return baseUrl.endsWith('/') ? baseUrl.slice(0, -1) : baseUrl
 }
 
-function unauthorized(reply: FastifyReply, env: Env): FastifyReply {
-  const metadata = new URL('/.well-known/oauth-protected-resource', env.DEEPCRM_API_PUBLIC_URL)
+function unauthorized(reply: FastifyReply, wwwAuthenticate: string): FastifyReply {
   return reply
     .code(401)
-    .header('WWW-Authenticate', `Bearer resource_metadata="${metadata.href}"`)
+    .header('WWW-Authenticate', wwwAuthenticate)
     .send({ error: 'unauthorized' })
 }
 
@@ -109,25 +112,6 @@ async function auditAuthFailure(
   }))
 }
 
-function toolsListFastId(request: FastifyRequest): string | number | null {
-  const body = request.body
-  if (typeof body !== 'object' || body === null || Array.isArray(body)) return null
-  const record = body as Record<string, unknown>
-  if (record['jsonrpc'] !== '2.0' || record['method'] !== 'tools/list') return null
-  const id = record['id']
-  if (typeof id !== 'string' && typeof id !== 'number') return null
-  const accept = request.headers.accept ?? ''
-  const contentType = request.headers['content-type'] ?? ''
-  if (
-    !contentType.includes('application/json')
-    || !accept.includes('application/json')
-    || !accept.includes('text/event-stream')
-  ) {
-    return null
-  }
-  return id
-}
-
 function toolExposure(principal: Principal): ToolExposure {
   return principal.kind === 'subject' ? { kind: 'only', tool: principal.tool } : { kind: 'all' }
 }
@@ -151,27 +135,28 @@ async function handleMcp(
   reply: FastifyReply,
   deps: AppDeps,
   env: Env,
-  apps: AppRegistry,
-  limiter: ProvisioningRateLimiter,
+  config: StaticMcpConfig,
 ): Promise<void> {
   const requestId = request.id
   let invocation: ReturnType<typeof expectedToolInvocation> | undefined
-  try {
-    invocation = expectedToolInvocation(request.body)
-  } catch {
-    await auditAuthFailure(deps, request, 'invalid_invocation')
-    unauthorized(reply, env)
-    return
+  if (env.REQUIRE_AUTH) {
+    try {
+      invocation = expectedToolInvocation(request.body)
+    } catch {
+      await auditAuthFailure(deps, request, 'invalid_invocation')
+      unauthorized(reply, config.wwwAuthenticate)
+      return
+    }
   }
   const principalResult = await authenticate(request.headers, {
     requireAuth: env.REQUIRE_AUTH,
     directClients: env.DEEPCRM_DIRECT_CLIENTS,
     requestId,
-    apps,
+    apps: config.apps,
     uoa: {
-      issuer: uoaIssuer(env.UOA_BASE_URL),
+      issuer: config.uoaIssuer,
       audience: env.DEEPCRM_API_PUBLIC_URL,
-      jwksUrl: new URL('/oauth/jwks.json', env.UOA_BASE_URL),
+      jwksUrl: config.uoaJwksUrl,
       now: deps.clock(),
     },
     contextAudience: env.DEEPCRM_API_PUBLIC_URL,
@@ -181,7 +166,7 @@ async function handleMcp(
   })
   if (!principalResult.ok) {
     await auditAuthFailure(deps, request, principalResult.reason)
-    unauthorized(reply, env)
+    unauthorized(reply, config.wwwAuthenticate)
     return
   }
 
@@ -190,7 +175,7 @@ async function handleMcp(
   // its binding never saw.
   if (principal.kind === 'subject' && Array.isArray(request.body)) {
     await auditAuthFailure(deps, request, 'subject_tool_mismatch')
-    unauthorized(reply, env)
+    unauthorized(reply, config.wwwAuthenticate)
     return
   }
   // buildActorContext is the single tenancy-resolution seam: it provisions a
@@ -208,13 +193,16 @@ async function handleMcp(
       if (
         principal.kind === 'delegated'
         && await isFirstContact(deps, principal.uoaTeamId)
-        && !limiter.allow(principal.app, deps.clock().getTime())
+        && !config.limiter.allow(principal.app, deps.clock().getTime())
       ) {
         await reply.code(429).header('Retry-After', '60').send({ error: 'provisioning_rate_limited' })
         return
       }
       ctx = await buildActorContext(deps, principal, requestId)
-      if (principal.kind === 'delegated') await recordPrincipalSeen(deps.db, ctx, principal)
+      if (principal.kind === 'delegated') {
+        await recordPrincipalSeen(deps.db, ctx, principal)
+        markPrincipalSeenLocally(deps.db, ctx.tenant.teamId, principal.uoaUserId, ctx.now.getTime())
+      }
     }
     if (
       env.REQUIRE_AUTH
@@ -223,13 +211,13 @@ async function handleMcp(
       && !await consumeReplay(deps, ctx, principal, invocation.tool, invocation.argsSha256)
     ) {
       await auditAuthFailure(deps, request, 'request_replay')
-      unauthorized(reply, env)
+      unauthorized(reply, config.wwwAuthenticate)
       return
     }
   } catch (error) {
     if (error instanceof TokenVersionRegressionError) {
       await auditAuthFailure(deps, request, 'token_version_regression')
-      unauthorized(reply, env)
+      unauthorized(reply, config.wwwAuthenticate)
       return
     }
     if (error instanceof ServiceError) {
@@ -239,16 +227,14 @@ async function handleMcp(
     throw error
   }
   const exposure = toolExposure(principal)
-  const fastToolsListId = toolsListFastId(request)
-  if (fastToolsListId !== null) {
-    await reply
-      .code(200)
-      .header('content-type', 'text/event-stream')
-      .header('cache-control', 'no-cache')
-      .header('connection', 'keep-alive')
-      .send(renderToolsListSse(exposure, deps.version, fastToolsListId))
+  if (!Array.isArray(request.body)) {
+    await dispatchMcpHttp(request, reply, ctx, deps, exposure)
     return
   }
+  const [{ StreamableHTTPServerTransport }, { buildMcpServer, installTransportResultWrapper }] = await Promise.all([
+    import('@modelcontextprotocol/sdk/server/streamableHttp.js'),
+    import('../mcp/server.js'),
+  ])
   const server = buildMcpServer(ctx, deps, exposure)
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined })
   installTransportResultWrapper(transport, deps.version)
@@ -262,11 +248,17 @@ async function handleMcp(
 }
 
 export function registerMcpHttpPlugin(app: FastifyInstance, deps: AppDeps, env: Env): void {
-  const apps = registry(env)
-  const limiter = new ProvisioningRateLimiter()
+  const metadata = new URL('/.well-known/oauth-protected-resource', env.DEEPCRM_API_PUBLIC_URL)
+  const config: StaticMcpConfig = {
+    apps: parseAppRegistry(env.DEEPCRM_APPS ?? '{}'),
+    limiter: new ProvisioningRateLimiter(),
+    uoaIssuer: uoaIssuer(env.UOA_BASE_URL),
+    uoaJwksUrl: new URL('/oauth/jwks.json', env.UOA_BASE_URL),
+    wwwAuthenticate: `Bearer resource_metadata="${metadata.href}"`,
+  }
 
   app.post('/mcp', async (request, reply) => {
-    await handleMcp(request, reply, deps, env, apps, limiter)
+    await handleMcp(request, reply, deps, env, config)
   })
   app.get('/mcp', async (_request, reply) => {
     await reply.code(405).header('Allow', 'POST').send({ error: 'method_not_allowed' })

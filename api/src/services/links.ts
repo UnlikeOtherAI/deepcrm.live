@@ -3,10 +3,9 @@ import {
   type Db,
   type Prisma,
 } from '@deepcrm/db'
-import { enqueue, type QueueEnqueueTx } from '@deepcrm/queue'
+import type { QueueEnqueueTx } from '@deepcrm/queue'
 import {
   linkRecords as engineLinkRecords,
-  loadSchema,
   unlinkRecords as engineUnlinkRecords,
   writeChanges,
   type LinkInput,
@@ -18,6 +17,7 @@ import {
 import { onBehalfOfUserId, AttributeSpec, ErrorCode, ServiceError, type ActorContext } from '@deepcrm/schemas'
 
 import type { AppDeps } from '../deps.js'
+import { loadRequestSchema } from './context.js'
 import {
   linkArgumentHash,
   reserveLinkReplay,
@@ -25,12 +25,12 @@ import {
   type LinkDescriptor,
 } from './link-idempotency.js'
 import { presentLink, type PublicLink } from './link-presenter.js'
-import { checkPolicy, type PolicyEvaluator, type PolicyRequest, type PolicyScopeRef } from './policy.js'
+import { loadPolicyEvaluator, type PolicyEvaluator, type PolicyRequest, type PolicyScopeRef } from './policy.js'
 import { recordBoundary } from './record-boundary.js'
-import { findVisibleRecord, requireVisibleRecord, type VisibleRecord } from './record-visibility.js'
-import { enqueueDerivedRefresh } from './record-mutation-effects.js'
+import { findVisibleRecord, findVisibleRecords, type VisibleRecord } from './record-visibility.js'
+import { enqueueRecordMutationEffects } from './record-mutation-effects.js'
 
-type LinkServiceTx = RecordTx & QueueEnqueueTx & Pick<Db, 'webhook'>
+type LinkServiceTx = RecordTx & QueueEnqueueTx & Pick<Db, 'webhook' | 'list'>
 type CommonInput = { idempotencyKey?: string; reason?: string }
 export type LinkRecordsServiceInput = LinkInput & CommonInput
 type UnlinkById = {
@@ -98,11 +98,13 @@ async function authorize(
   ctx: ActorContext,
   descriptor: LinkDescriptor,
   requests: readonly PolicyRequest[],
+  bypassCache = false,
 ): Promise<void> {
-  const checked = await Promise.all(requests.map(async (request) => ({
+  const evaluator = await loadPolicyEvaluator(deps.db, ctx, requests, bypassCache)
+  const checked = requests.map((request) => ({
     request,
-    decision: await checkPolicy(deps.db, ctx, request),
-  })))
+    decision: evaluator.evaluate(request),
+  }))
   const hardDenied = checked.find(({ decision }) => !decision.allowed && !decision.requiresApproval)
   const rejected = hardDenied ?? checked.find(({ decision }) => (
     !decision.allowed || decision.requiresApproval
@@ -114,6 +116,24 @@ async function authorize(
     'Link operation is not permitted',
     { resource: rejected.request.resourceType, action: rejected.request.action },
   )
+}
+
+async function requireVisibleBatch(
+  deps: AppDeps,
+  ctx: ActorContext,
+  ids: readonly string[],
+): Promise<VisibleRecord[]> {
+  const unique = [...new Set(ids)]
+  const visible = await findVisibleRecords(deps.db, ctx, unique)
+  if (visible.length !== unique.length) {
+    throw new ServiceError(ErrorCode.NOT_FOUND, 'Record not found')
+  }
+  const byId = new Map(visible.map((record) => [record.id, record]))
+  return ids.map((id) => {
+    const found = byId.get(id)
+    if (found === undefined) throw new ServiceError(ErrorCode.NOT_FOUND, 'Record not found')
+    return found
+  })
 }
 
 function scopes(ctx: ActorContext, records: readonly VisibleRecord[]): PolicyScopeRef[] {
@@ -193,53 +213,18 @@ async function authorizeResolved(
   resolved: ResolvedLinkOperation,
   data: Record<string, unknown> | undefined,
 ): Promise<void> {
-  const records = await Promise.all(resolved.endpointRecordIds.map((id) => (
-    requireVisibleRecord(deps.db, ctx, id)
-  )))
+  const records = await requireVisibleBatch(deps, ctx, resolved.endpointRecordIds)
   const relation = schema.relationTypesById.get(resolved.relationTypeId)
   if (relation === undefined) {
     throw new ServiceError(ErrorCode.SCHEMA_CONFLICT, 'Relation type is not active')
   }
-  await authorize(deps, ctx, descriptor, linkPolicyRequests(ctx, relation, records, data))
-}
-
-async function enqueueChanges(
-  tx: LinkServiceTx,
-  ctx: ActorContext,
-  touchedRecordIds: readonly string[],
-  lastSeq: number,
-): Promise<void> {
-  for (const recordId of touchedRecordIds) {
-    await enqueue(tx, {
-      organizationId: ctx.tenant.organizationId,
-      teamId: ctx.tenant.teamId,
-      type: 'record.reindex',
-      payload: { organizationId: ctx.tenant.organizationId, teamId: ctx.tenant.teamId, recordId },
-      idempotencyKey: `reindex:${recordId}:${lastSeq}`,
-      priority: 100,
-    })
-  }
-  await enqueueDerivedRefresh(tx, ctx, touchedRecordIds, `derived:${ctx.tenant.teamId}:${lastSeq}`)
-  const activeWebhooks = await tx.webhook.count({
-    where: { ...tenantWhere(ctx.tenant), active: true },
-  })
-  if (activeWebhooks === 0) return
-  const bucket = Math.floor(ctx.now.getTime() / 30_000)
-  await enqueue(tx, {
-    organizationId: ctx.tenant.organizationId,
-    teamId: ctx.tenant.teamId,
-    type: 'change.deliver',
-    payload: { organizationId: ctx.tenant.organizationId, teamId: ctx.tenant.teamId },
-    idempotencyKey: `deliver:${ctx.tenant.teamId}:${bucket}`,
-    visibleAt: new Date(ctx.now.getTime() + 30_000),
-    priority: 100,
-    maxAttempts: 6,
-  })
+  await authorize(deps, ctx, descriptor, linkPolicyRequests(ctx, relation, records, data), true)
 }
 
 async function runWrite(
   deps: AppDeps,
   ctx: ActorContext,
+  schema: LoadedSchema,
   descriptor: LinkDescriptor,
   operation: (tx: LinkServiceTx) => Promise<LinkOperationResult>,
 ): Promise<LinkServiceResult> {
@@ -257,7 +242,7 @@ async function runWrite(
     const sequences = await writeChanges(serviceTx, ctx, changes)
     const lastSeq = sequences.at(-1)
     if (lastSeq !== undefined) {
-      await enqueueChanges(serviceTx, ctx, engineResult.touchedRecordIds, lastSeq)
+      await enqueueRecordMutationEffects(serviceTx, ctx, sequences, engineResult.touchedRecordIds, schema)
     }
     await storeLinkReplay(serviceTx, ctx, reservation, result)
     if (lastSeq === undefined) return result
@@ -344,10 +329,9 @@ export function linkRecords(
 ): Promise<LinkServiceResult> {
   return recordBoundary(deps.db, deps.ids, ctx, async () => {
     try {
-      const [schema, from, to] = await Promise.all([
-        loadSchema(deps.db, ctx.tenant),
-        requireVisibleRecord(deps.db, ctx, input.fromRecordId),
-        requireVisibleRecord(deps.db, ctx, input.toRecordId),
+      const [schema, initialRecords] = await Promise.all([
+        loadRequestSchema(deps, ctx),
+        requireVisibleBatch(deps, ctx, [input.fromRecordId, input.toRecordId]),
       ])
       const { idempotencyKey, reason, ...engineInput } = input
       const descriptor: LinkDescriptor = {
@@ -366,11 +350,10 @@ export function linkRecords(
         resourceId: null,
       }
       const relation = relationBySlug(schema, input.relationType)
-      const initialRecords = [from, to]
       await authorize(deps, ctx, descriptor, linkPolicyRequests(
         ctx, relation, initialRecords, input.data,
       ))
-      return runWrite(deps, ctx, descriptor, (tx) => engineLinkRecords(
+      return runWrite(deps, ctx, schema, descriptor, (tx) => engineLinkRecords(
         tx,
         ctx,
         schema,
@@ -393,10 +376,9 @@ export function unlinkRecords(
   return recordBoundary(deps.db, deps.ids, ctx, async () => {
     try {
       const target = await resolveUnlinkTarget(deps, ctx, input)
-      const [schema, from, to] = await Promise.all([
-        loadSchema(deps.db, ctx.tenant),
-        requireVisibleRecord(deps.db, ctx, target.fromRecordId),
-        requireVisibleRecord(deps.db, ctx, target.toRecordId),
+      const [schema, initialRecords] = await Promise.all([
+        loadRequestSchema(deps, ctx),
+        requireVisibleBatch(deps, ctx, [target.fromRecordId, target.toRecordId]),
       ])
       const descriptor: LinkDescriptor = {
         tool: 'crm_unlink',
@@ -416,14 +398,13 @@ export function unlinkRecords(
         resourceId: target.linkId,
       }
       const relation = relationBySlug(schema, target.relationType)
-      const initialRecords = [from, to]
       await authorize(
         deps,
         ctx,
         descriptor,
         linkPolicyRequests(ctx, relation, initialRecords, undefined),
       )
-      return runWrite(deps, ctx, descriptor, (tx) => engineUnlinkRecords(
+      return runWrite(deps, ctx, schema, descriptor, (tx) => engineUnlinkRecords(
         tx,
         ctx,
         schema,

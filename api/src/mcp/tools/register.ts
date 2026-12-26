@@ -1,4 +1,4 @@
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
+import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { toJsonSchemaCompat } from '@modelcontextprotocol/sdk/server/zod-json-schema-compat.js'
 import type { RequestHandlerExtra } from '@modelcontextprotocol/sdk/shared/protocol.js'
 import {
@@ -163,7 +163,9 @@ function compileToolInputSchema(inputSchema: z.ZodObject<z.ZodRawShape>): Tool['
  */
 export class StaticToolRegistry {
   private readonly toolsByName = new Map<string, StaticToolRuntime>()
-  private readonly descriptors: Tool[] = []
+  private readonly descriptorBuilders = new Map<string, () => Tool>()
+  private readonly compiledDescriptors = new Map<string, Tool>()
+  private readonly orderedNames: string[] = []
   private readonly singleLists = new Map<string, { tools: Tool[] }>()
   private allList: { tools: Tool[] } | undefined
 
@@ -173,13 +175,13 @@ export class StaticToolRegistry {
       throw new Error(`Tool '${definition.name}' is already registered`)
     }
     const inputSchema = z.object(definition.input).strict()
-    const descriptor: Tool = {
+    const buildDescriptor = (): Tool => ({
       name: definition.name,
       title: definition.title,
       description: definition.description,
       inputSchema: compileToolInputSchema(inputSchema),
       _meta: toolClassMeta(definition.group, definition.access),
-    }
+    })
     const runtime: StaticToolRuntime = {
       async invoke(invocation, options, params, extra): Promise<CallToolResult> {
         const startedAt = options.clock()
@@ -209,15 +211,65 @@ export class StaticToolRegistry {
       },
     }
     this.toolsByName.set(definition.name, runtime)
-    this.descriptors.push(descriptor)
-    this.singleLists.set(definition.name, { tools: [descriptor] })
+    this.descriptorBuilders.set(definition.name, buildDescriptor)
+    this.orderedNames.push(definition.name)
     this.allList = undefined
   }
 
+  private descriptorFor(name: string): Tool | undefined {
+    const cached = this.compiledDescriptors.get(name)
+    if (cached !== undefined) return cached
+    const build = this.descriptorBuilders.get(name)
+    if (build === undefined) return undefined
+    const built = build()
+    this.compiledDescriptors.set(name, built)
+    return built
+  }
+
   listFor(exposure: ToolExposure): { tools: Tool[] } {
-    return exposure.kind === 'all'
-      ? (this.allList ??= { tools: this.descriptors })
-      : (this.singleLists.get(exposure.tool) ?? { tools: [] })
+    if (exposure.kind === 'all') {
+      if (this.allList === undefined) {
+        const tools: Tool[] = []
+        for (const name of this.orderedNames) {
+          const descriptor = this.descriptorFor(name)
+          if (descriptor !== undefined) tools.push(descriptor)
+        }
+        this.allList = { tools }
+      }
+      return this.allList
+    }
+    const existing = this.singleLists.get(exposure.tool)
+    if (existing !== undefined) return existing
+    const descriptor = this.descriptorFor(exposure.tool)
+    if (descriptor === undefined) return { tools: [] }
+    const listed = { tools: [descriptor] }
+    this.singleLists.set(exposure.tool, listed)
+    return listed
+  }
+
+  async callDirect(
+    name: string,
+    params: unknown,
+    invocation: ToolInvocationContext,
+    options: ToolRuntimeOptions,
+    exposure: ToolExposure,
+    extra: ToolExtra,
+  ): Promise<CallToolResult> {
+    const tool = this.toolsByName.get(name)
+    if (tool === undefined) throw new McpError(McpErrorCode.InvalidParams, 'Tool not found')
+    if (!exposes(exposure, name)) {
+      const refused = new ServiceError(
+        ErrorCode.POLICY_DENIED,
+        'This call may run only the tool its caller attested',
+      )
+      return toolError(refused, {
+        tool: name,
+        requestId: options.requestId,
+        durationMs: 0,
+        log: options.log,
+      })
+    }
+    return tool.invoke(invocation, options, params, extra)
   }
 
   attach(
@@ -229,28 +281,21 @@ export class StaticToolRegistry {
     server.server.registerCapabilities({ tools: { listChanged: true } })
     const listed = this.listFor(exposure)
     server.server.setRequestHandler(ListToolsRequestSchema, () => listed)
-    server.server.setRequestHandler(MrtrCallToolRequestSchema, async (request, extra) => {
-      const tool = this.toolsByName.get(request.params.name)
-      if (tool === undefined) throw new McpError(McpErrorCode.InvalidParams, 'Tool not found')
-      if (!exposes(exposure, request.params.name)) {
-        const refused = new ServiceError(
-          ErrorCode.POLICY_DENIED,
-          'This call may run only the tool its caller attested',
-        )
-        return toolError(refused, {
-          tool: request.params.name,
-          requestId: options.requestId,
-          durationMs: 0,
-          log: options.log,
-        })
-      }
-      return tool.invoke(invocation, options, {
-        arguments: request.params.arguments,
-        inputResponses: request.params.inputResponses,
-        requestState: request.params.requestState,
-        _meta: request.params._meta,
-      }, extra)
-    })
+    server.server.setRequestHandler(MrtrCallToolRequestSchema, async (request, extra) => (
+      this.callDirect(
+        request.params.name,
+        {
+          arguments: request.params.arguments,
+          inputResponses: request.params.inputResponses,
+          requestState: request.params.requestState,
+          _meta: request.params._meta,
+        },
+        invocation,
+        options,
+        exposure,
+        extra,
+      )
+    ))
   }
 }
 

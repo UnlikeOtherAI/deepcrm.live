@@ -146,7 +146,10 @@ export function matchingInputsChanged(
       continue
     }
     for (const slug of rule.attributeSlugs) {
-      if (canonicalJson(before[slug] ?? null) !== canonicalJson(after[slug] ?? null)) return true
+      const prev = before[slug]
+      const next = after[slug]
+      if (prev === next) continue
+      if (canonicalJson(prev ?? null) !== canonicalJson(next ?? null)) return true
     }
   }
   return false
@@ -169,31 +172,61 @@ export async function materializeMatchingKeys(
     rule, normalizedHash: matchingTupleHash(tuple),
   })))
   if (entries.length === 0) return
-  await lockKeys(tx, schema.teamId, entries.map((entry) => `match:${entry.rule.id}:${entry.normalizedHash}`))
-  await tx.recordMatchLookupKey.createMany({
-    data: entries.map((entry) => ({
-      organizationId: objectType.organizationId,
-      teamId: schema.teamId,
-      matchingRuleId: entry.rule.id,
-      normalizedHash: entry.normalizedHash,
-      recordId,
-    })),
-  })
-  const blockEntries = entries.filter(
-    (entry) => entry.rule.action === 'block' && entry.rule.generation.state === 'active',
-  )
-  if (blockEntries.length === 0) return
-  const inserted = await tx.recordMatchKey.createMany({
-    data: blockEntries.map((entry) => ({
-      organizationId: objectType.organizationId,
-      teamId: schema.teamId,
-      matchingRuleId: entry.rule.id,
-      normalizedHash: entry.normalizedHash,
-      recordId,
-    })),
-    skipDuplicates: true,
-  })
-  if (inserted.count === blockEntries.length) return
+  const blockEntries = entries
+    .filter((entry) => entry.rule.action === 'block' && entry.rule.generation.state === 'active')
+    .sort((left, right) => {
+      if (left.rule.id !== right.rule.id) return left.rule.id < right.rule.id ? -1 : 1
+      return left.normalizedHash < right.normalizedHash ? -1 : left.normalizedHash > right.normalizedHash ? 1 : 0
+    })
+  if (blockEntries.length === 0) {
+    await tx.recordMatchLookupKey.createMany({
+      data: entries.map((entry) => ({
+        organizationId: objectType.organizationId,
+        teamId: schema.teamId,
+        matchingRuleId: entry.rule.id,
+        normalizedHash: entry.normalizedHash,
+        recordId,
+      })),
+      skipDuplicates: true,
+    })
+    return
+  }
+  // Canonical sort on blockEntries + PostgreSQL's unique index on record_match_keys
+  // serializes concurrent writers via ON CONFLICT DO NOTHING without a separate
+  // advisory-lock round-trip, and writes both lookup + block keys in 1 atomic CTE.
+  const blockRuleIds = blockEntries.map((entry) => entry.rule.id)
+  const blockHashes = blockEntries.map((entry) => entry.normalizedHash)
+  const lookupRuleIds = entries.map((entry) => entry.rule.id)
+  const lookupHashes = entries.map((entry) => entry.normalizedHash)
+  const insertedRows = await tx.$queryRaw<Array<{ count: number }>>`
+    WITH ins_block AS (
+      INSERT INTO record_match_keys (id, organization_id, team_id, matching_rule_id, normalized_hash, record_id)
+      SELECT
+        gen_random_uuid(),
+        ${objectType.organizationId}::uuid,
+        ${schema.teamId}::uuid,
+        u.rule_id,
+        u.normalized_hash,
+        ${recordId}::uuid
+      FROM unnest(${blockRuleIds}::uuid[], ${blockHashes}::text[]) AS u(rule_id, normalized_hash)
+      ON CONFLICT (matching_rule_id, normalized_hash) DO NOTHING
+      RETURNING 1
+    ),
+    ins_lookup AS (
+      INSERT INTO record_match_lookup_keys (id, organization_id, team_id, matching_rule_id, normalized_hash, record_id)
+      SELECT
+        gen_random_uuid(),
+        ${objectType.organizationId}::uuid,
+        ${schema.teamId}::uuid,
+        u.rule_id,
+        u.normalized_hash,
+        ${recordId}::uuid
+      FROM unnest(${lookupRuleIds}::uuid[], ${lookupHashes}::text[]) AS u(rule_id, normalized_hash)
+      ON CONFLICT (matching_rule_id, normalized_hash, record_id) DO NOTHING
+    )
+    SELECT count(*)::integer AS count FROM ins_block
+  `
+  if ((insertedRows[0]?.count ?? 0) === blockEntries.length) return
   for (const entry of blockEntries) {
     const winner = await tx.recordMatchKey.findFirst({
       where: {
@@ -290,6 +323,13 @@ export async function refreshMatchingRecords(
   const records = options.preloadedRecords
     ?? await finalMatchingRecords(tx, tenant, schema, touchedRecordIds, options)
   for (const record of records) {
+    if (
+      options.isNewRecord === true
+      && (schema.matchingRulesByObjectTypeId.get(record.objectType.id)?.length ?? 0) === 0
+      && (schema.replacementMatchingRulesByObjectTypeId.get(record.objectType.id)?.length ?? 0) === 0
+    ) {
+      continue
+    }
     await materializeMatchingKeys(
       tx, schema, record.objectType, record.id, record.data, options.isNewRecord === true,
     )

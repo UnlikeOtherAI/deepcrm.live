@@ -7,8 +7,7 @@ import {
   type AttributeSpec as AttributeSpecValue,
   onBehalfOfUserId,
 } from '@deepcrm/schemas'
-import { loadSchema, validateRecordData, type LoadedList,
-  type LoadedObjectType, type LoadedSchema } from '@deepcrm/schema-engine'
+import { loadSchema, type LoadedList, type LoadedSchema } from '@deepcrm/schema-engine'
 import { Prisma, tenantWhere, type Db, type PolicyAction } from '@deepcrm/db'
 
 import type { AppDeps } from '../deps.js'
@@ -20,9 +19,13 @@ import {
   checkPolicy, loadPolicyEvaluator, type PolicyEvaluator, type PolicyRequest, type PolicyScopeRef,
 } from './policy.js'
 import { recordBoundary } from './record-boundary.js'
-import { requireVisibleRecord } from './record-visibility.js'
 import { enqueueDynamicListRefresh } from './record-mutation-effects.js'
-import { configInput, defaultJson, jsonInput } from './list-attribute-config.js'
+import { configInput, defaultJson } from './list-attribute-config.js'
+import {
+  requireVisibleRecordsOrdered,
+  validatedEntryDataWithTarget,
+  validationTarget,
+} from './list-entries-validation.js'
 import { dynamicStatus, presentList, recordAccess, type DynamicListStatus,
   type ListDetail } from './list-presenters.js'
 
@@ -41,7 +44,10 @@ export type ListEntriesResult = {
   list: { kind: 'static' | 'dynamic'; refresh_state: 'ready' | 'refreshing' | 'failed'; evaluation_version: number }
 }
 type VisibleEntryRow = { id: string; recordId: string; data: unknown; position: number }
-type ListTx = Pick<Db, '$queryRaw' | '$executeRaw' | 'auditLog' | 'policyRule' | 'team' | 'list' | 'attribute' | 'listEntry' | 'queueJob'>
+type ListTx = Pick<
+  Db,
+  '$queryRaw' | '$executeRaw' | 'auditLog' | 'policyRule' | 'team' | 'list' | 'attribute' | 'listEntry' | 'queueJob'
+>
 
 function failure(code: typeof ErrorCode.NOT_FOUND | typeof ErrorCode.SCHEMA_CONFLICT, message: string): never {
   throw new ServiceError(code, message)
@@ -203,7 +209,7 @@ export async function createList(
   deps: AppDeps, ctx: ActorContext, input: CreateListInput,
 ): Promise<ListDetail> {
   return recordBoundary(deps.db, deps.ids, ctx, async () => {
-    const schema = await loadSchema(deps.db, ctx.tenant)
+    const schema = await loadRequestSchema(deps, ctx)
     const kind = input.kind ?? 'static'
     const objectType = input.objectType === undefined
       ? undefined : selectedObjectType(schema, input.objectType)
@@ -302,28 +308,6 @@ export async function listStatus(
   return { status }
 }
 
-function validationTarget(schema: LoadedSchema, list: LoadedList): [LoadedSchema, LoadedObjectType] {
-  const target: LoadedObjectType = { id: list.id, organizationId: list.organizationId, teamId: list.teamId,
-    slug: list.slug, singularName: list.name, pluralName: list.name, description: list.description, icon: null,
-    kind: 'custom', templateSlug: null, primaryAttributeId: null, archivedAt: null, createdByType: list.createdByType,
-    createdById: list.createdById, createdAt: list.createdAt, updatedAt: list.updatedAt, attributes: list.attributes,
-    attributeGroups: [] }
-  const attributes = new Map(schema.attributesByObjectTypeId)
-  attributes.set(list.id, schema.attributesByListId.get(list.id) ?? new Map())
-  const archived = new Map(schema.archivedAttributeSlugsByObjectTypeId)
-  archived.set(list.id, new Set())
-  return [{ ...schema, attributesByObjectTypeId: attributes, archivedAttributeSlugsByObjectTypeId: archived }, target]
-}
-
-function validatedEntryData(
-  schema: LoadedSchema, list: LoadedList, data: Record<string, unknown> | undefined,
-): Record<string, unknown> {
-  const [validationSchema, target] = validationTarget(schema, list)
-  const result = validateRecordData(validationSchema, target, {}, data ?? {}, 'create')
-  if (result.linkOps.length > 0) failure(ErrorCode.SCHEMA_CONFLICT, 'List entry links are not supported')
-  return jsonInput(result.data)
-}
-
 function plainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
@@ -359,11 +343,12 @@ export async function addListEntries(
     if (new Set(ids).size !== ids.length) {
       throw new ServiceError(ErrorCode.VALIDATION_FAILED, 'List entries contain duplicate record ids')
     }
-    const records = await Promise.all(ids.map((id) => requireVisibleRecord(deps.db, ctx, id)))
+    const records = await requireVisibleRecordsOrdered(deps, ctx, ids)
     if (list.objectTypeId !== null && records.some((record) => record.objectTypeId !== list.objectTypeId)) {
       throw new ServiceError(ErrorCode.VALIDATION_FAILED, 'Record object type does not match list')
     }
-    const data = input.entries.map((entry) => validatedEntryData(schema, list, entry.data))
+    const [validationSchema, target] = validationTarget(schema, list)
+    const data = input.entries.map((entry) => validatedEntryDataWithTarget(validationSchema, target, entry.data))
     const added = await mutate(deps, ctx, 'crm_list_add', list.id,
       entryWriteRequests(ctx, list, records, data), async (tx) => {
       await tx.$queryRaw`SELECT id FROM lists WHERE id = ${list.id}::uuid
@@ -391,7 +376,7 @@ export async function removeListEntries(
   return recordBoundary(deps.db, deps.ids, ctx, async () => {
     const [, list] = await activeList(deps, ctx, listSlug)
     if (list.kind === 'dynamic') failure(ErrorCode.SCHEMA_CONFLICT, 'Dynamic lists do not accept manual entries')
-    const records = await Promise.all(recordIds.map((id) => requireVisibleRecord(deps.db, ctx, id)))
+    const records = await requireVisibleRecordsOrdered(deps, ctx, recordIds)
     const removed = await mutate(deps, ctx, 'crm_list_remove', list.id,
       entryWriteRequests(ctx, list, records, []), async (tx) => {
       const count = await tx.$executeRaw`
@@ -462,13 +447,14 @@ export async function listEntries(
       loadPolicyEvaluator(deps.db, ctx, requests),
       getManyRecords(deps, ctx, page.map((row) => row.recordId), { schema }),
     ])
+    const [validationSchema, target] = validationTarget(schema, list)
     const records = new Map<string, RecordOut>(batch.records.map((record) => [record.id, record]))
     const entries = page.flatMap((row) => {
       const record = records.get(row.recordId)
       if (record === undefined) return []
       const raw = plainRecord(row.data)
         ? row.data : failure(ErrorCode.SCHEMA_CONFLICT, 'Stored list entry data is invalid')
-      const valid = validatedEntryData(schema, list, raw)
+      const valid = validatedEntryDataWithTarget(validationSchema, target, raw)
       const data = Object.fromEntries(Object.entries(valid).filter(([slug]) => {
         const attribute = schema.attributesByListId.get(list.id)?.get(slug)
         if (attribute === undefined) return false

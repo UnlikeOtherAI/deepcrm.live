@@ -45,6 +45,7 @@ export type RecordQueryInput = {
   includeTotal?: boolean
   cursor?: string
   limit?: number
+  prevalidated?: boolean
 }
 
 export type RecordQueryResult = {
@@ -79,6 +80,24 @@ function invalidQuery(path: string, message: string): never {
 }
 
 function parseQuery(input: RecordQueryInput, maxLimit = 200): NormalizedQuery {
+  if (input.prevalidated === true) {
+    const limit = input.limit ?? 50
+    if (!Number.isInteger(limit) || limit < 1 || limit > maxLimit) {
+      invalidQuery('/limit', `Limit must be an integer from 1 to ${maxLimit}`)
+    }
+    const parsedAttributes = input.attributes === undefined
+      ? undefined
+      : (input.attributes.length <= 1 ? input.attributes : [...new Set(input.attributes)].sort())
+    return {
+      recordState: input.recordState ?? 'active',
+      objectType: input.objectType,
+      ...(input.filter === undefined ? {} : { filter: input.filter }),
+      sort: input.sort ?? [{ system: 'created_at', direction: 'desc' }],
+      ...(parsedAttributes === undefined ? {} : { attributes: parsedAttributes }),
+      includeTotal: input.includeTotal ?? false,
+      limit,
+    }
+  }
   if (input.recordState !== undefined && input.recordState !== 'active' && input.recordState !== 'deleted') {
     invalidQuery('/record_state', 'Record state must be active or deleted')
   }
@@ -151,7 +170,7 @@ function binding(
   }
 }
 
-function buildQueryPolicyHints(
+export function buildQueryPolicyHints(
   evaluator: PolicyEvaluator,
   scopes: PolicyScopeRef[],
   sensitiveAttributes: readonly LoadedAttribute[],
@@ -224,6 +243,7 @@ async function queryRecordsOperation(
       ...(after === undefined ? {} : { after }),
       limit: query.limit,
       includeTotal: query.includeTotal,
+      ...(query.attributes === undefined ? {} : { projectAttributes: query.attributes }),
       ...(policyHints === undefined ? {} : { policyHints }),
     }
     const page = await engineQueryRecords(
@@ -254,7 +274,7 @@ export function queryRecords(
 export async function countRecords(
   deps: AppDeps,
   ctx: ActorContext,
-  input: Pick<RecordQueryInput, 'objectType' | 'filter'>,
+  input: Pick<RecordQueryInput, 'objectType' | 'filter' | 'prevalidated'>,
 ): Promise<{ count: number }> {
   return recordBoundary(deps.db, deps.ids, ctx, async () => {
     const query = parseQuery({
@@ -263,6 +283,7 @@ export async function countRecords(
       attributes: [],
       includeTotal: true,
       limit: 1,
+      prevalidated: input.prevalidated,
     })
     const teamScopes = [{ scope: 'team' as const, id: ctx.tenant.teamId }]
     const [schema, evaluator] = await Promise.all([

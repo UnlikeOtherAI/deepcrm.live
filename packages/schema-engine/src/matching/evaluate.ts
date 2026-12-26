@@ -28,6 +28,7 @@ function score(candidate: MatchCandidateFact): number | null {
 export type FindMatchesOptions = {
   preloadedSource?: FinalMatchingRecord
   policyHints?: QueryPolicyHints
+  skipActiveBlockingRules?: boolean
 }
 
 export async function findMatches(
@@ -72,6 +73,14 @@ export async function findMatches(
           value: data[rule.attributeSlugs[0] ?? ''] ?? null, score: row.score,
         }],
       })
+      continue
+    }
+    if (
+      options.skipActiveBlockingRules === true
+      && rule.action === 'block'
+      && rule.generation.state === 'active'
+      && rule.generation.keysReadyAt !== null
+    ) {
       continue
     }
     const hashes = matchingTuples(schema, objectType, rule, data).map(matchingTupleHash)

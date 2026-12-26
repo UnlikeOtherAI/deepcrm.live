@@ -1,5 +1,4 @@
 import {
-  tenantWhere,
   type Attribute,
   type AttributeGroup,
   type AttributeDerivation,
@@ -12,10 +11,20 @@ import {
   type Pipeline,
   type PipelineStage,
   type RelationType,
+  type Sensitivity,
   type TenantRef,
   type View,
 } from '@deepcrm/db'
-import { ErrorCode, ServiceError } from '@deepcrm/schemas'
+import { AttributeSpec, ErrorCode, ServiceError, type AttributeSpec as AttributeSpecType } from '@deepcrm/schemas'
+import {
+  loadSchemaSnapshotSql,
+  prismaSchemaSource,
+  type MetadataRows,
+  type SchemaLoadSource,
+  type TeamVersion,
+} from './snapshot-sql.js'
+
+export type { SchemaLoadSource } from './snapshot-sql.js'
 
 export type LoadedAttribute = Readonly<Attribute & {
   derivation?: (AttributeDerivation & { dependencies: AttributeDerivationDependency[] }) | null
@@ -41,16 +50,21 @@ export type LoadedSchema = Readonly<{
   relationTypes: readonly LoadedRelationType[]
   pipelines: readonly LoadedPipeline[]
   lists: readonly LoadedList[]
+  dynamicLists: readonly LoadedList[]
   views: readonly LoadedView[]
   matchingRules: readonly LoadedMatchingRule[]
   replacementMatchingRules: readonly LoadedMatchingRule[]
+  hasDerivedAttributes: boolean
   objectTypesBySlug: ReadonlyMap<string, LoadedObjectType>
   objectTypesById: ReadonlyMap<string, LoadedObjectType>
   attributesById: ReadonlyMap<string, LoadedAttribute>
   attributesByObjectTypeId: ReadonlyMap<string, ReadonlyMap<string, LoadedAttribute>>
+  attributeSensitivityByObjectTypeId: ReadonlyMap<string, ReadonlyMap<string, Sensitivity>>
   archivedAttributeSlugsByObjectTypeId: ReadonlyMap<string, ReadonlySet<string>>
   relationTypesBySlug: ReadonlyMap<string, LoadedRelationType>
   relationTypesById: ReadonlyMap<string, LoadedRelationType>
+  allRelationTypesById: ReadonlyMap<string, LoadedRelationType>
+  parsedEdgeAttributesByRelationId: ReadonlyMap<string, readonly AttributeSpecType[]>
   pipelinesBySlug: ReadonlyMap<string, LoadedPipeline>
   pipelinesByObjectTypeId: ReadonlyMap<string, readonly LoadedPipeline[]>
   listsBySlug: ReadonlyMap<string, LoadedList>
@@ -67,20 +81,6 @@ export type LoadedSchema = Readonly<{
     attributeSlug: string,
   ) => LoadedRelationType | undefined
 }>
-
-type TeamVersion = { id: string; schemaVersion: number }
-type MetadataRows = {
-  objectTypes: Array<ObjectType & { attributes: LoadedAttribute[]; attributeGroups?: AttributeGroup[] }>
-  relationTypes: RelationType[]
-  pipelines: Array<Pipeline & { stages: PipelineStage[] }>
-  lists: Array<List & { attributes: Attribute[] }>
-  views: View[]
-  matchingRules: Array<MatchingRule & { generation: MatchingRuleGeneration }>
-}
-export type SchemaLoadSource = {
-  readVersion: (tenant: TenantRef) => Promise<TeamVersion | null>
-  readMetadata: (tenant: TenantRef) => Promise<MetadataRows>
-}
 
 const cache = new Map<string, LoadedSchema>()
 const CACHE_LIMIT = 64
@@ -227,8 +227,9 @@ function buildSchema(
   team: TeamVersion,
   rows: MetadataRows,
   bootstrapGenerationId: string | undefined = undefined,
+  alreadyOwned = false,
 ): LoadedSchema {
-  const copied = structuredClone(rows)
+  const copied = alreadyOwned ? rows : structuredClone(rows)
   freezeDeep(copied)
   const objectTypes: readonly LoadedObjectType[] = Object.freeze(copied.objectTypes.map(
     (objectType) => Object.freeze({
@@ -238,6 +239,7 @@ function buildSchema(
     }),
   ))
   const relationTypes: readonly LoadedRelationType[] = copied.relationTypes
+  const allRelations: readonly LoadedRelationType[] = copied.allRelationTypes ?? copied.relationTypes
   const pipelines: readonly LoadedPipeline[] = Object.freeze(copied.pipelines.map((pipeline) => Object.freeze({
     ...pipeline,
     stages: Object.freeze(pipeline.stages.filter((stage) => stage.archivedAt === null)),
@@ -246,6 +248,12 @@ function buildSchema(
     ...list,
     attributes: Object.freeze(list.attributes.filter((attribute) => attribute.archivedAt === null)),
   })))
+  const dynamicLists: readonly LoadedList[] = Object.freeze(lists.filter((list) => list.kind === 'dynamic'))
+  const hasDerivedAttributes = objectTypes.some((objectType) => (
+    objectType.attributes.some((attribute) => (
+      attribute.valueSource !== 'stored' && attribute.valueSource !== 'system'
+    ))
+  ))
   const activeObjectTypeIds = new Set(objectTypes.map((objectType) => objectType.id))
   const views: readonly LoadedView[] = Object.freeze(copied.views.filter((view) => (
     activeObjectTypeIds.has(view.objectTypeId)
@@ -287,6 +295,10 @@ function buildSchema(
     objectType.id,
     new ImmutableMap(objectType.attributes.map((attribute) => pair(attribute.slug, attribute))),
   )))
+  const attributeSensitivityByObjectTypeId = new ImmutableMap(copied.objectTypes.map((objectType) => pair(
+    objectType.id,
+    new ImmutableMap(objectType.attributes.map((attribute) => pair(attribute.slug, attribute.sensitivity))),
+  )))
   const archivedAttributeSlugsByObjectTypeId = new ImmutableMap(copied.objectTypes.map((objectType) => pair(
     objectType.id,
     new ImmutableSet(objectType.attributes
@@ -299,6 +311,15 @@ function buildSchema(
   const relationTypesById = new ImmutableMap(relationTypes.map(
     (relationType) => pair(relationType.id, relationType),
   ))
+  const allRelationTypesById = new ImmutableMap(allRelations.map(
+    (relationType) => pair(relationType.id, relationType),
+  ))
+  const parsedEdgeEntries: Array<readonly [string, readonly AttributeSpecType[]]> = []
+  for (const relationType of allRelations) {
+    const parsedEdges = AttributeSpec.array().safeParse(relationType.edgeAttributes)
+    if (parsedEdges.success) parsedEdgeEntries.push(pair(relationType.id, Object.freeze(parsedEdges.data)))
+  }
+  const parsedEdgeAttributesByRelationId = new ImmutableMap(parsedEdgeEntries)
   const pipelinesBySlug = new ImmutableMap(pipelines.map((pipeline) => pair(pipeline.slug, pipeline)))
   const pipelinesByObjectTypeId = new ImmutableMap(objectTypes.map((objectType) => pair(
     objectType.id,
@@ -367,16 +388,21 @@ function buildSchema(
     relationTypes,
     pipelines,
     lists,
+    dynamicLists,
     views,
     matchingRules,
     replacementMatchingRules,
+    hasDerivedAttributes,
     objectTypesBySlug,
     objectTypesById,
     attributesById,
     attributesByObjectTypeId,
+    attributeSensitivityByObjectTypeId,
     archivedAttributeSlugsByObjectTypeId,
     relationTypesBySlug,
     relationTypesById,
+    allRelationTypesById,
+    parsedEdgeAttributesByRelationId,
     pipelinesBySlug,
     pipelinesByObjectTypeId,
     listsBySlug,
@@ -415,53 +441,12 @@ export async function loadSchemaFromSource(
   throw schemaConflict('schema_version_changed_during_load')
 }
 
-function prismaSchemaSource(db: Db): SchemaLoadSource {
-  return {
-    readVersion: (target) => db.team.findFirst({
-      where: { id: target.teamId, organizationId: target.organizationId },
-      select: { id: true, schemaVersion: true },
-    }),
-    readMetadata: async (target) => {
-      const activeWhere = { ...tenantWhere(target), archivedAt: null }
-      const [objectTypes, relationTypes, pipelines, lists, views, matchingRules] = await Promise.all([
-        db.objectType.findMany({
-          where: activeWhere,
-          include: {
-            attributes: {
-              where: tenantWhere(target),
-              include: { derivation: { include: { dependencies: true } } },
-              orderBy: { position: 'asc' },
-            },
-            attributeGroups: { where: tenantWhere(target), orderBy: { position: 'asc' } },
-          },
-          orderBy: { slug: 'asc' },
-        }),
-        db.relationType.findMany({ where: activeWhere, orderBy: { slug: 'asc' } }),
-        db.pipeline.findMany({
-          where: activeWhere,
-          include: { stages: { where: tenantWhere(target), orderBy: [{ position: 'asc' }, { slug: 'asc' }] } },
-          orderBy: { slug: 'asc' },
-        }),
-        db.list.findMany({
-          where: tenantWhere(target),
-          include: {
-            attributes: {
-              where: { ...tenantWhere(target), archivedAt: null },
-              orderBy: { position: 'asc' },
-            },
-          },
-          orderBy: { slug: 'asc' },
-        }),
-        db.view.findMany({ where: tenantWhere(target), orderBy: { slug: 'asc' } }),
-        db.matchingRule.findMany({
-          where: tenantWhere(target),
-          include: { generation: true },
-          orderBy: [{ objectTypeId: 'asc' }, { position: 'asc' }],
-        }),
-      ])
-      return { objectTypes, relationTypes, pipelines, lists, views, matchingRules }
-    },
+function hasCachedTeamSchema(teamId: string): boolean {
+  const prefix = teamKeyPrefix(teamId)
+  for (const key of cache.keys()) {
+    if (key.startsWith(prefix)) return true
   }
+  return false
 }
 
 export async function loadSchema(
@@ -472,6 +457,27 @@ export async function loadSchema(
     const existing = cache.get(key)
     if (existing !== undefined) return touchCached(key, existing)
   }
+  if (typeof db.$queryRaw === 'function') {
+    if (options.useCache !== false && options.knownSchemaVersion === undefined && hasCachedTeamSchema(tenant.teamId)) {
+      const current = await db.team.findFirst({
+        where: { id: tenant.teamId, organizationId: tenant.organizationId },
+        select: { id: true, schemaVersion: true },
+      })
+      if (current === null) throw tenantError()
+      const existing = cache.get(cacheKey(current.id, current.schemaVersion))
+      if (existing !== undefined) return touchCached(cacheKey(current.id, current.schemaVersion), existing)
+    }
+    const snapshot = await loadSchemaSnapshotSql(db, tenant)
+    if (snapshot === null) throw tenantError()
+    const key = cacheKey(snapshot.team.id, snapshot.team.schemaVersion)
+    if (options.useCache !== false) {
+      const existing = cache.get(key)
+      if (existing !== undefined) return touchCached(key, existing)
+    }
+    const loaded = buildSchema(snapshot.team, snapshot.rows, undefined, true)
+    if (options.useCache !== false) cacheSchema(key, loaded)
+    return loaded
+  }
   return loadSchemaFromSource(prismaSchemaSource(db), tenant, options)
 }
 
@@ -480,6 +486,11 @@ export async function loadSchemaForMatchingBootstrap(
   tenant: TenantRef,
   generationId: string,
 ): Promise<LoadedSchema> {
+  if (typeof db.$queryRaw === 'function') {
+    const snapshot = await loadSchemaSnapshotSql(db, tenant)
+    if (snapshot === null) throw tenantError()
+    return buildSchema(snapshot.team, snapshot.rows, generationId, true)
+  }
   return loadSchemaFromSource(prismaSchemaSource(db), tenant, {
     bootstrapGenerationId: generationId,
     useCache: false,

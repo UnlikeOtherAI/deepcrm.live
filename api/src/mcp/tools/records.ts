@@ -15,14 +15,14 @@ import {
 } from '../../services/records.js'
 import { withStaticApproval } from './approval.js'
 import { defineStaticTool, type StaticToolRegistry } from './register.js'
-import { ok, taskCreated } from './result.js'
+import { okJson, taskCreated } from './result.js'
 
 type ToolLink = {
   relation_type: string; to_record_id: string; data?: Record<string, unknown>; label?: string
 }
 
 function jsonResult(value: Record<string, unknown>) {
-  return ok(value, JSON.stringify(value))
+  return okJson(value)
 }
 
 function inlineLinks(links: readonly ToolLink[] | undefined) {
@@ -106,7 +106,7 @@ export function registerRecordTools(registry: StaticToolRegistry): void {
       objectType: args.object_type, recordState: args.record_state,
       filter: args.filter === undefined ? undefined : Filter.parse(args.filter),
       sort: args.sort, attributes: args.attributes, includeTotal: args.include_total,
-      cursor: args.cursor, limit: args.limit,
+      cursor: args.cursor, limit: args.limit, prevalidated: true,
     })),
   })
   defineStaticTool(registry, {
@@ -116,6 +116,7 @@ export function registerRecordTools(registry: StaticToolRegistry): void {
     handler: async (args, _mrtr, _extra, { deps, ctx }) => jsonResult(await countRecords(deps, ctx, {
       objectType: args.object_type,
       filter: args.filter === undefined ? undefined : Filter.parse(args.filter),
+      prevalidated: true,
     })),
   })
   defineStaticTool(registry, {

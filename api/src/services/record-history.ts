@@ -17,6 +17,7 @@ import {
 } from '@deepcrm/schemas'
 
 import type { AppDeps } from '../deps.js'
+import { loadRequestSchema } from './context.js'
 import type { HistoryCursorBinding } from './history-cursor.js'
 import {
   loadPolicyEvaluator,
@@ -30,6 +31,7 @@ import {
   findVisibleLiveRecords,
   resolveVisibleRecord,
   requireVisibleRecord,
+  visibleWhere,
   type VisibleRecord,
 } from './record-visibility.js'
 
@@ -202,23 +204,6 @@ async function currentAttributes(
   })
 }
 
-async function currentLinkAttributes(
-  deps: AppDeps,
-  ctx: ActorContext,
-): Promise<readonly CurrentLinkAttribute[]> {
-  const relations = await deps.db.relationType.findMany({
-    where: tenantWhere(ctx.tenant),
-    select: { slug: true, edgeAttributes: true },
-    orderBy: { slug: 'asc' },
-  })
-  return relations.flatMap((relation) => AttributeSpec.array().parse(relation.edgeAttributes)
-    .map((attribute) => ({
-      relationType: relation.slug,
-      slug: attribute.slug,
-      sensitivity: attribute.sensitivity,
-    })))
-}
-
 async function currentLinkedRecords(
   deps: AppDeps,
   ctx: ActorContext,
@@ -287,23 +272,38 @@ export async function buildHistoryAccess(
   tool: 'crm_record_at' | 'crm_record_history' | 'crm_record_timeline',
   id: string,
   requested?: readonly string[],
+  preloadedRecord?: VisibleRecord,
 ): Promise<HistoryAccess> {
-  const record = await requireVisibleRecord(deps.db, ctx, id)
-  const [attributes, linkAttributes, linkedRecords] = await Promise.all([
-    currentAttributes(deps, ctx, record),
-    currentLinkAttributes(deps, ctx),
-    currentLinkedRecords(deps, ctx, record.id),
+  const [record, schema, linkedRecords, evaluator] = await Promise.all([
+    preloadedRecord !== undefined
+      ? Promise.resolve(preloadedRecord)
+      : requireVisibleRecord(deps.db, ctx, id),
+    loadRequestSchema(deps, ctx),
+    currentLinkedRecords(deps, ctx, id),
+    loadPolicyEvaluator(deps.db, ctx, [
+      { resourceType: 'record', action: 'view', scopes: [{ scope: 'team', id: ctx.tenant.teamId }] },
+      { resourceType: 'attribute', action: 'view', scopes: [{ scope: 'team', id: ctx.tenant.teamId }] },
+    ]),
   ])
+  const cachedSensitivities = schema.attributeSensitivityByObjectTypeId.get(record.objectTypeId)
+  const attributes: readonly CurrentAttribute[] = cachedSensitivities !== undefined
+    ? [...cachedSensitivities.entries()].map(([slug, sensitivity]) => ({ slug, sensitivity }))
+    : await currentAttributes(deps, ctx, record)
+  const linkAttributes: CurrentLinkAttribute[] = []
+  for (const relation of schema.allRelationTypesById.values()) {
+    const specs = schema.parsedEdgeAttributesByRelationId.get(relation.id)
+      ?? AttributeSpec.array().parse(relation.edgeAttributes)
+    for (const attribute of specs) {
+      linkAttributes.push({
+        relationType: relation.slug,
+        slug: attribute.slug,
+        sensitivity: attribute.sensitivity,
+      })
+    }
+  }
   const selected = requestedAttributes(attributes, requested)
   const policyScopes = scopes(ctx, record)
   const viewRecord = recordRequest(policyScopes)
-  const requests = [
-    viewRecord,
-    ...selected.map((attribute) => attributeRequest(policyScopes, attribute)),
-    ...linkAttributes.map((attribute) => attributeRequest(policyScopes, attribute)),
-    ...linkedRecords.map((linked) => recordRequest(scopes(ctx, linked))),
-  ]
-  const evaluator = await loadPolicyEvaluator(deps.db, ctx, requests)
   await authorizeRecord(deps, ctx, tool, record, viewRecord, evaluator)
   if (requested !== undefined) {
     const denied = rejection(selected.map((attribute) => {
@@ -352,7 +352,9 @@ export async function recordAt(
     const id = recordId(input.recordId)
     const at = historyTime(input.at)
     const resolved = await resolveVisibleRecord(deps.db, ctx, id)
-    const visibility = await buildHistoryAccess(deps, ctx, 'crm_record_at', resolved.record.id)
+    const visibility = await buildHistoryAccess(
+      deps, ctx, 'crm_record_at', resolved.record.id, undefined, resolved.record,
+    )
     const result = await engineRecordAt(deps.db, ctx.tenant, resolved.record.id, at, visibility)
     return { record_at: result }
   })
@@ -369,15 +371,76 @@ export async function recordHistory(
     const after = normalized.cursor === undefined
       ? undefined
       : deps.historyCursor.open(normalized.cursor, cursorBinding)
-    const visibility = await buildHistoryAccess(
-      deps, ctx, 'crm_record_history', normalized.recordId, normalized.attributes,
-    )
+    const [anchor, schema, evaluator] = await Promise.all([
+      deps.db.record.findFirst({
+        where: { ...visibleWhere(ctx), id: normalized.recordId },
+        select: { id: true, objectTypeId: true, displayName: true },
+      }),
+      loadRequestSchema(deps, ctx),
+      loadPolicyEvaluator(deps.db, ctx, [
+        { resourceType: 'record', action: 'view', scopes: [{ scope: 'team', id: ctx.tenant.teamId }] },
+        { resourceType: 'attribute', action: 'view', scopes: [{ scope: 'team', id: ctx.tenant.teamId }] },
+      ]),
+    ])
+    if (anchor === null) throw new ServiceError(ErrorCode.NOT_FOUND, 'Record not found')
+    const cachedSensitivities = schema.attributeSensitivityByObjectTypeId.get(anchor.objectTypeId)
+    const attributes: readonly CurrentAttribute[] = cachedSensitivities !== undefined
+      ? [...cachedSensitivities.entries()].map(([slug, sensitivity]) => ({ slug, sensitivity }))
+      : await currentAttributes(deps, ctx, anchor)
+    const linkAttributes: CurrentLinkAttribute[] = []
+    const relationsById = new Map<string, { slug: string; projectionAttributeSlug: string | null }>()
+    for (const relation of schema.allRelationTypesById.values()) {
+      relationsById.set(relation.id, {
+        slug: relation.slug,
+        projectionAttributeSlug: relation.projectionAttributeSlug,
+      })
+      const specs = schema.parsedEdgeAttributesByRelationId.get(relation.id)
+        ?? AttributeSpec.array().parse(relation.edgeAttributes)
+      for (const attribute of specs) {
+        linkAttributes.push({
+          relationType: relation.slug,
+          slug: attribute.slug,
+          sensitivity: attribute.sensitivity,
+        })
+      }
+    }
+    const selected = requestedAttributes(attributes, normalized.attributes)
+    const policyScopes = scopes(ctx, anchor)
+    await authorizeRecord(deps, ctx, 'crm_record_history', anchor, recordRequest(policyScopes), evaluator)
+    if (normalized.attributes !== undefined) {
+      const denied = rejection(selected.map((attribute) => {
+        const request = attributeRequest(policyScopes, attribute)
+        return { request, decision: evaluator.evaluate(request) }
+      }))
+      if (denied !== undefined) {
+        await writeDeniedAudit(deps, ctx, 'crm_record_history', anchor)
+        throw new ServiceError(
+          denied.decision.requiresApproval ? ErrorCode.APPROVAL_REQUIRED : ErrorCode.POLICY_DENIED,
+          'Record history attribute is not permitted',
+          { resource: denied.request.resourceType, action: denied.request.action },
+        )
+      }
+    }
+    const objectType = schema.objectTypesById.get(anchor.objectTypeId)
+    const preloadedSummary = objectType === undefined
+      ? undefined
+      : { id: anchor.id, displayName: anchor.displayName, objectType: { slug: objectType.slug } }
     const page = await engineRecordHistory(deps.db, ctx.tenant, {
       recordId: normalized.recordId,
       ...(normalized.attributes === undefined ? {} : { attributes: normalized.attributes }),
       ...(after === undefined ? {} : { after }),
       limit: normalized.limit,
-      ...visibility,
+      ...(preloadedSummary === undefined ? {} : { preloadedSummary }),
+      relationsById,
+      visibleAttributeSlugs: visibleAttributes(evaluator, policyScopes, attributes),
+      visibleLinkDataSlugsByRelationType: visibleLinkAttributes(evaluator, policyScopes, linkAttributes),
+      resolveVisibleLinkedRecordIds: async (relatedIds) => {
+        const linked = await findVisibleLiveRecords(deps.db, ctx, relatedIds)
+        return new Set(linked.flatMap((row) => {
+          const decision = evaluator.evaluate(recordRequest(scopes(ctx, row)))
+          return decision.allowed && !decision.requiresApproval ? [row.id] : []
+        }))
+      },
     })
     return {
       changes: page.changes,

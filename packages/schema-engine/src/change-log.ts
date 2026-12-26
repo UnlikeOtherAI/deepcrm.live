@@ -1,4 +1,4 @@
-import { Prisma, type AuditTx, type Db, type TenantRef } from '@deepcrm/db'
+import { type AuditTx, type Db, type TenantRef } from '@deepcrm/db'
 import { ErrorCode, ServiceError, type ActorContext } from '@deepcrm/schemas'
 
 import type { ChangeIntent } from './records/changes.js'
@@ -17,51 +17,115 @@ export type SchemaChangeIntent = Omit<ChangeIntent, 'recordId' | 'kind'> & {
   kind: 'schema_change'
 }
 
-function json(value: JsonValue | null): Prisma.InputJsonValue | typeof Prisma.JsonNull {
-  return value === null ? Prisma.JsonNull : value
+type SerializedChangeRow = {
+  ord: number
+  record_id: string | null
+  group_id: string | null
+  kind: string
+  attribute_slug: string | null
+  relation_type_id: string | null
+  link_id: string | null
+  old_value: JsonValue | null
+  new_value: JsonValue | null
+  snapshot: JsonValue | null
+  reason: string | null
+  resulting_version: number
 }
 
-/** The team row serializes allocations until the caller's mutation transaction commits. */
+/**
+ * Allocates commit-ordered `teams.feed_seq` and inserts all `record_changes`
+ * rows in a single atomic SQL CTE, halving `teams` row-lock hold time and
+ * eliminating a round-trip per write.
+ */
 export async function writeChangeRows(
   tx: ChangeLogTx,
   author: ChangeAuthor,
   changes: readonly (ChangeIntent | SchemaChangeIntent)[],
 ): Promise<number[]> {
   if (changes.length === 0) return []
+  const count = changes.length
+  const payload: SerializedChangeRow[] = new Array<SerializedChangeRow>(count)
+  for (let i = 0; i < count; i += 1) {
+    const change = changes[i]
+    if (change === undefined) throw new ServiceError(ErrorCode.INTERNAL, 'Missing change intent')
+    payload[i] = {
+      ord: i + 1,
+      record_id: change.recordId,
+      group_id: change.groupId,
+      kind: change.kind === 'schema_change' ? 'schema' : change.kind,
+      attribute_slug: change.attributeSlug,
+      relation_type_id: change.relationTypeId,
+      link_id: change.linkId,
+      old_value: change.oldValue,
+      new_value: change.newValue,
+      snapshot: change.snapshot,
+      reason: change.reason,
+      resulting_version: change.resultingVersion,
+    }
+  }
+  const rowsJson = JSON.stringify(payload)
+  const runId = author.provenance?.runId ?? null
+  const toolCallId = author.provenance?.toolCallId ?? null
   const [team] = await tx.$queryRaw<{ feedSeq: bigint }[]>`
-    UPDATE teams SET feed_seq = feed_seq + ${changes.length}::bigint, updated_at = CURRENT_TIMESTAMP
-    WHERE id = ${author.tenant.teamId}::uuid AND organization_id = ${author.tenant.organizationId}::uuid
-    RETURNING feed_seq AS "feedSeq"
+    WITH alloc AS (
+      UPDATE teams
+      SET feed_seq = feed_seq + ${count}::bigint, updated_at = CURRENT_TIMESTAMP
+      WHERE id = ${author.tenant.teamId}::uuid
+        AND organization_id = ${author.tenant.organizationId}::uuid
+      RETURNING feed_seq
+    ),
+    inserted AS (
+      INSERT INTO record_changes (
+        id, organization_id, team_id, record_id, group_id, kind, attribute_slug,
+        relation_type_id, link_id, old_value, new_value, snapshot,
+        actor_type, actor_id, on_behalf_of, run_id, tool_call_id, request_id,
+        reason, resulting_version, seq, occurred_at
+      )
+      SELECT
+        gen_random_uuid(),
+        ${author.tenant.organizationId}::uuid,
+        ${author.tenant.teamId}::uuid,
+        r.record_id,
+        r.group_id,
+        r.kind::"ChangeKind",
+        r.attribute_slug,
+        r.relation_type_id,
+        r.link_id,
+        COALESCE(r.old_value, 'null'::jsonb),
+        COALESCE(r.new_value, 'null'::jsonb),
+        COALESCE(r.snapshot, 'null'::jsonb),
+        ${author.actor.type}::"ActorType",
+        ${author.actor.id},
+        ${author.onBehalfOf},
+        ${runId},
+        ${toolCallId},
+        ${author.requestId},
+        r.reason,
+        r.resulting_version,
+        alloc.feed_seq - ${count}::bigint + r.ord,
+        CURRENT_TIMESTAMP
+      FROM alloc
+      CROSS JOIN jsonb_to_recordset(${rowsJson}::jsonb) AS r(
+        ord integer,
+        record_id uuid,
+        group_id uuid,
+        kind text,
+        attribute_slug text,
+        relation_type_id uuid,
+        link_id uuid,
+        old_value jsonb,
+        new_value jsonb,
+        snapshot jsonb,
+        reason text,
+        resulting_version integer
+      )
+      RETURNING seq
+    )
+    SELECT feed_seq AS "feedSeq" FROM alloc
   `
   if (team === undefined) throw new ServiceError(ErrorCode.NOT_FOUND, 'Tenant team not found')
-  const first = Number(team.feedSeq) - changes.length + 1
-  const sequences = changes.map((_, index) => first + index)
-  const rows = changes.map((change, index) => {
-    const seq = sequences[index]
-    if (seq === undefined) throw new ServiceError(ErrorCode.INTERNAL, 'Missing change sequence')
-    return {
-      organizationId: author.tenant.organizationId,
-      teamId: author.tenant.teamId,
-      recordId: change.recordId,
-      kind: change.kind,
-      attributeSlug: change.attributeSlug,
-      relationTypeId: change.relationTypeId,
-      linkId: change.linkId,
-      groupId: change.groupId,
-      oldValue: json(change.oldValue),
-      newValue: json(change.newValue),
-      snapshot: json(change.snapshot),
-      actorType: author.actor.type,
-      actorId: author.actor.id,
-      onBehalfOf: author.onBehalfOf,
-      runId: author.provenance?.runId ?? null,
-      toolCallId: author.provenance?.toolCallId ?? null,
-      requestId: author.requestId,
-      reason: change.reason,
-      resultingVersion: change.resultingVersion,
-      seq: BigInt(seq),
-    }
-  })
-  await tx.recordChange.createMany({ data: rows })
+  const first = Number(team.feedSeq) - count + 1
+  const sequences: number[] = new Array<number>(count)
+  for (let i = 0; i < count; i += 1) sequences[i] = first + i
   return sequences
 }

@@ -38,13 +38,14 @@ function prismaObject(value: {
   );
 }
 
-async function live(
+async function livePair(
   tx: RecordTx,
   ctx: ActorContext,
-  id: string,
-): Promise<ActiveRecord> {
-  const found = await tx.record.findFirst({
-    where: { ...tenantWhere(ctx.tenant), id },
+  fromId: string,
+  toId: string,
+): Promise<[ActiveRecord, ActiveRecord]> {
+  const rows = await tx.record.findMany({
+    where: { ...tenantWhere(ctx.tenant), id: { in: [fromId, toId] } },
     select: {
       id: true,
       objectTypeId: true,
@@ -53,13 +54,18 @@ async function live(
       mergedIntoId: true,
     },
   });
-  if (found === null || found.deletedAt !== null)
-    throw new ServiceError(ErrorCode.NOT_FOUND, "Record not found");
-  if (found.mergedIntoId !== null)
-    throw new ServiceError(ErrorCode.MERGED, "Record has been merged", {
-      redirect_to: found.mergedIntoId,
-    });
-  return found;
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  const check = (id: string): ActiveRecord => {
+    const found = byId.get(id);
+    if (found === undefined || found.deletedAt !== null)
+      throw new ServiceError(ErrorCode.NOT_FOUND, "Record not found");
+    if (found.mergedIntoId !== null)
+      throw new ServiceError(ErrorCode.MERGED, "Record has been merged", {
+        redirect_to: found.mergedIntoId,
+      });
+    return found;
+  };
+  return [check(fromId), check(toId)];
 }
 
 function compatible(
@@ -129,23 +135,19 @@ async function bumpVersions(
   ctx: ActorContext,
   endpoints: readonly string[],
 ): Promise<ReadonlyMap<string, number>> {
-  const versions = new Map<string, number>();
-  for (const id of endpoints) {
-    const updated = await tx.record.updateMany({
-      where: { ...tenantWhere(ctx.tenant), id, deletedAt: null },
-      data: { version: { increment: 1 } },
-    });
-    if (updated.count !== 1)
-      throw new ServiceError(ErrorCode.NOT_FOUND, "Record not found");
-    const row = await tx.record.findFirst({
-      where: { ...tenantWhere(ctx.tenant), id },
-      select: { version: true },
-    });
-    if (row === null)
-      throw new ServiceError(ErrorCode.NOT_FOUND, "Record not found");
-    versions.set(id, row.version);
-  }
-  return versions;
+  if (endpoints.length === 0) return new Map();
+  const rows = await tx.$queryRaw<Array<{ id: string; version: number }>>`
+    UPDATE records
+    SET version = version + 1, updated_at = CURRENT_TIMESTAMP
+    WHERE organization_id = ${ctx.tenant.organizationId}::uuid
+      AND team_id = ${ctx.tenant.teamId}::uuid
+      AND id = ANY(${[...endpoints]}::uuid[])
+      AND deleted_at IS NULL
+    RETURNING id, version
+  `;
+  if (rows.length !== endpoints.length)
+    throw new ServiceError(ErrorCode.NOT_FOUND, "Record not found");
+  return new Map(rows.map((row) => [row.id, row.version]));
 }
 
 function unlinkChanges(
@@ -237,22 +239,15 @@ export async function linkRecords(
     },
     orderBy: { id: "asc" as const },
   };
-  const preliminary = await tx.recordLink.findMany(query);
+  // lockLinkTopology holds an exclusive team-wide link lock, so no concurrent
+  // transaction can insert or end links while we lock and check endpoints.
+  const conflicts = await tx.recordLink.findMany(query);
   await lockRecords(tx, ctx.tenant.teamId, [
     input.fromRecordId,
     input.toRecordId,
-    ...preliminary.flatMap((item) => [item.fromRecordId, item.toRecordId]),
+    ...conflicts.flatMap((item) => [item.fromRecordId, item.toRecordId]),
   ]);
-  const [from, to, discoveredConflicts] = await Promise.all([
-    live(tx, ctx, input.fromRecordId),
-    live(tx, ctx, input.toRecordId),
-    tx.recordLink.findMany(query),
-  ]);
-  await lockRecords(tx, ctx.tenant.teamId, discoveredConflicts.flatMap((item) => [
-    item.fromRecordId,
-    item.toRecordId,
-  ]));
-  const conflicts = await tx.recordLink.findMany(query);
+  const [from, to] = await livePair(tx, ctx, input.fromRecordId, input.toRecordId);
   compatible(relationType, from, to);
   const data = validatedEdgeData(input.data, relationType);
   if (onResolved !== undefined)

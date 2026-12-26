@@ -59,6 +59,23 @@ export async function countQueryRecords(
   return totalRows[0]?.total ?? 0
 }
 
+function needsLinkProjection(
+  schema: LoadedSchema,
+  objectType: LoadedObjectType,
+  projectAttributes: readonly string[] | undefined,
+): boolean {
+  const backing = schema.backingRelationsByObjectTypeId.get(objectType.id)
+  if (backing === undefined || backing.length === 0) return false
+  if (projectAttributes === undefined) return true
+  if (projectAttributes.length === 0) return false
+  const attrs = schema.attributesByObjectTypeId.get(objectType.id)
+  if (attrs === undefined) return false
+  for (const slug of projectAttributes) {
+    if (attrs.get(slug)?.type === 'record_reference') return true
+  }
+  return false
+}
+
 export async function queryRecords(
   tx: QueryTx,
   tenant: TenantRef,
@@ -69,15 +86,31 @@ export async function queryRecords(
 ): Promise<QueryPage> {
   const compiled = compileQuery(tenant, ctx, schema, objectType, input)
   const limit = input.limit ?? 50
-  const [rows, totalRows] = input.includeTotal
-    ? await Promise.all([
-      tx.$queryRaw<QueryRow[]>(compiled.sql),
-      tx.$queryRaw<Array<{ total: number }>>(compiled.countSql),
-    ])
-    : [await tx.$queryRaw<QueryRow[]>(compiled.sql), []]
+  let rows: QueryRow[]
+  let total: number | undefined
+  if (input.includeTotal) {
+    if (input.after === undefined && input.filter !== undefined) {
+      rows = await tx.$queryRaw<QueryRow[]>(compiled.sql)
+      if (rows.length <= limit) {
+        total = rows.length
+      } else {
+        const totalRows = await tx.$queryRaw<Array<{ total: number }>>(compiled.countSql)
+        total = totalRows[0]?.total ?? 0
+      }
+    } else {
+      const [fetchedRows, totalRows] = await Promise.all([
+        tx.$queryRaw<QueryRow[]>(compiled.sql),
+        tx.$queryRaw<Array<{ total: number }>>(compiled.countSql),
+      ])
+      rows = fetchedRows
+      total = totalRows[0]?.total ?? 0
+    }
+  } else {
+    rows = await tx.$queryRaw<QueryRow[]>(compiled.sql)
+  }
   const page = rows.slice(0, limit)
-  const hasBackingRelations = (schema.backingRelationsByObjectTypeId.get(objectType.id)?.length ?? 0) > 0
-  const links = !hasBackingRelations || page.length === 0 ? [] : await tx.recordLink.findMany({
+  const projectLinks = needsLinkProjection(schema, objectType, input.projectAttributes)
+  const links = !projectLinks || page.length === 0 ? [] : await tx.recordLink.findMany({
     where: {
       organizationId: tenant.organizationId,
       teamId: tenant.teamId,
@@ -96,8 +129,10 @@ export async function queryRecords(
     bucket.push(link)
   }
   const records = page.map(({ cursorValues: _cursorValues, ...record }) => {
-    if (!hasBackingRelations) return record
-    const projected = projectLinksIntoData(schema, objectType.slug, linksByRecord.get(record.id) ?? [])
+    if (!projectLinks || linksByRecord.size === 0) return record
+    const recordLinks = linksByRecord.get(record.id)
+    if (recordLinks === undefined) return record
+    const projected = projectLinksIntoData(schema, objectType.slug, recordLinks)
     return Object.keys(projected).length === 0
       ? record
       : { ...record, data: { ...record.data, ...projected } }
@@ -106,6 +141,6 @@ export async function queryRecords(
   return {
     records,
     next: nextRow === undefined ? null : nextCursor(page.at(-1)?.cursorValues, page.at(-1)?.id ?? ''),
-    ...(input.includeTotal ? { total: totalRows[0]?.total ?? 0 } : {}),
+    ...(input.includeTotal ? { total: total ?? 0 } : {}),
   }
 }

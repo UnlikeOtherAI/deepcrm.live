@@ -15,7 +15,7 @@ import {
   updatePipeline,
 } from '../../services/pipeline.js'
 import { defineStaticTool, type StaticToolRegistry } from './register.js'
-import { ok } from './result.js'
+import { okJson } from './result.js'
 
 export function registerPipelineTools(registry: StaticToolRegistry): void {
   defineStaticTool(registry, {
@@ -24,7 +24,7 @@ export function registerPipelineTools(registry: StaticToolRegistry): void {
     input: CrmPipelineDefine.in.shape,
     handler: async (args, _mrtr, _extra, { deps, ctx }) => {
       const result = await definePipeline(deps, ctx, args)
-      return ok(result, JSON.stringify(result))
+      return okJson(result)
     },
   })
   defineStaticTool(registry, {
@@ -33,7 +33,7 @@ export function registerPipelineTools(registry: StaticToolRegistry): void {
     input: CrmPipelineUpdate.in.shape,
     handler: async (args, _mrtr, _extra, { deps, ctx }) => {
       const result = await updatePipeline(deps, ctx, args)
-      return ok(result, JSON.stringify(result))
+      return okJson(result)
     },
   })
   defineStaticTool(registry, {
@@ -42,7 +42,7 @@ export function registerPipelineTools(registry: StaticToolRegistry): void {
     input: CrmPipelineStageSet.in.shape,
     handler: async (args, _mrtr, _extra, { deps, ctx }) => {
       const result = await setPipelineStage(deps, ctx, args)
-      return ok(result, JSON.stringify(result))
+      return okJson(result)
     },
   })
   defineStaticTool(registry, {
@@ -51,7 +51,7 @@ export function registerPipelineTools(registry: StaticToolRegistry): void {
     input: CrmPipelineStagesList.in.shape,
     handler: async (args, _mrtr, _extra, { deps, ctx }) => {
       const result = await listPipelineStages(deps, ctx, args)
-      return ok(result, JSON.stringify(result))
+      return okJson(result)
     },
   })
   defineStaticTool(registry, {
@@ -66,7 +66,7 @@ export function registerPipelineTools(registry: StaticToolRegistry): void {
         filter: args.filter === undefined ? undefined : Filter.parse(args.filter),
         since: args.since,
       })
-      return ok(result, JSON.stringify(result))
+      return okJson(result)
     },
   })
 }
