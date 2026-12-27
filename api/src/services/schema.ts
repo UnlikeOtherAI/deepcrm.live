@@ -173,10 +173,21 @@ export async function runSchemaDefine<T>(
   approval?: ApprovalConsumption,
 ): Promise<T> {
   await requireSchemaDefine(deps, ctx)
-  const result = await inSchemaTransaction(deps, async (tx) => {
+  const result = await deps.db.$transaction(async (tx) => {
+    const decision = await checkPolicy(tx, ctx, {
+      resourceType: 'schema',
+      action: 'define',
+      scopes: [{ scope: 'team', id: ctx.tenant.teamId }],
+    }, true)
+    if (!decision.allowed || decision.requiresApproval) {
+      throw new ServiceError(
+        decision.requiresApproval ? ErrorCode.APPROVAL_REQUIRED : ErrorCode.POLICY_DENIED,
+        'Schema definition is not permitted',
+      )
+    }
     await approval?.consume(tx)
     return operation(tx, actor(ctx))
-  })
+  }, { timeout: 30_000 })
   clearRequestSchemaVersion(ctx)
   return result
 }

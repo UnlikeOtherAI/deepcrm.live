@@ -80,7 +80,7 @@ async function authorize(deps: AppDeps, ctx: ActorContext): Promise<void> {
     resourceType: 'export',
     action: 'export',
     scopes: [{ scope: 'team', id: ctx.tenant.teamId }],
-  })
+  }, true)
   if (decision.allowed && !decision.requiresApproval) return
   throw new ServiceError(
     decision.requiresApproval ? ErrorCode.APPROVAL_REQUIRED : ErrorCode.POLICY_DENIED,

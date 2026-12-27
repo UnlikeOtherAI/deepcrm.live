@@ -292,10 +292,15 @@ export async function setPipelineStage(deps: AppDeps, ctx: ActorContext, input: 
     }
     const objectType = schema.objectTypesById.get(record.objectTypeId)
     if (objectType === undefined) throw new ServiceError(ErrorCode.SCHEMA_CONFLICT, 'Schema metadata is inconsistent')
+    const stageScopes = [
+      { scope: 'team' as const, id: ctx.tenant.teamId },
+      { scope: 'object_type' as const, id: objectType.id },
+      { scope: 'record' as const, id: record.id },
+    ]
     const decision = evaluator.evaluate({
       resourceType: 'record',
       action: 'edit',
-      scopes: [{ scope: 'team', id: ctx.tenant.teamId }, { scope: 'object_type', id: objectType.id }],
+      scopes: stageScopes,
     })
     if (!decision.allowed || decision.requiresApproval) {
       throw new ServiceError(decision.requiresApproval ? ErrorCode.APPROVAL_REQUIRED : ErrorCode.POLICY_DENIED,
@@ -309,6 +314,17 @@ export async function setPipelineStage(deps: AppDeps, ctx: ActorContext, input: 
       ...(parsed.reason === undefined ? {} : { reason: parsed.reason }),
     })
     const result = await deps.db.$transaction(async (tx) => {
+      const txDecision = await checkPolicy(tx, ctx, {
+        resourceType: 'record',
+        action: 'edit',
+        scopes: stageScopes,
+      }, true)
+      if (!txDecision.allowed || txDecision.requiresApproval) {
+        throw new ServiceError(
+          txDecision.requiresApproval ? ErrorCode.APPROVAL_REQUIRED : ErrorCode.POLICY_DENIED,
+          'Pipeline stage update is not permitted',
+        )
+      }
       const reservation = await reserveStageSet(tx, ctx, parsed.idempotency_key, hash)
       if (reservation.kind === 'replay') return reservation.result
       const engineResult = await engineSetRecordStage(tx, ctx, schema, {

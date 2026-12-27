@@ -400,9 +400,6 @@ async function normalize(
     select: { feedSeq: true, schemaVersion: true },
   })
   if (team === null) throw new ServiceError(ErrorCode.NOT_FOUND, 'Tenant team not found')
-  if (input.cursor === undefined && input.from === undefined) {
-    return { changes: [], next_cursor: team.feedSeq.toString(), has_more: false }
-  }
   let objectTypeIds: ReadonlySet<string> | undefined
   let objectTypeSlugs: ReadonlySet<string> | undefined
   if (input.objectTypes !== undefined) {
@@ -420,6 +417,9 @@ async function normalize(
     })
     objectTypeIds = new Set(selected.map((objectType) => objectType.id))
     objectTypeSlugs = new Set(selected.map((objectType) => objectType.slug))
+  }
+  if (input.cursor === undefined && input.from === undefined) {
+    return { changes: [], next_cursor: team.feedSeq.toString(), has_more: false }
   }
   return {
     cursor: input.cursor === undefined ? 0n : cursor(input.cursor),

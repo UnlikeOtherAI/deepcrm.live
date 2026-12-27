@@ -7,29 +7,40 @@ import { withTenantGuard } from './tenant-guard.js'
 // the caller explicitly sets `connection_limit` in DATABASE_URL.
 const DEFAULT_CONNECTION_LIMIT = '10'
 
+const HOST_LIST_PATTERN = '(?:\\[[0-9A-Fa-f:.%]+\\]|[A-Za-z0-9._-]+)(?::\\d+)?'
+  + '(?:,(?:\\[[0-9A-Fa-f:.%]+\\]|[A-Za-z0-9._-]+)(?::\\d+)?)*'
+const BARE_HOST_END_RE = new RegExp(`^${HOST_LIST_PATTERN}(?=[/#]|$)`, 'u')
+const BARE_HOST_QUERY_RE = new RegExp(`^${HOST_LIST_PATTERN}(?=\\?[^/?#@]*=)`, 'u')
+const AT_HOST_RE = new RegExp(`^${HOST_LIST_PATTERN}(?=[/?#]|$)`, 'u')
+
+function findAuthorityEnd(rest: string): number {
+  if (rest.startsWith('/') || rest.startsWith('?') || rest.startsWith('#')) return 0
+  const bareEnd = BARE_HOST_END_RE.exec(rest)
+  if (bareEnd !== null) return bareEnd[0].length
+  const bareQuery = BARE_HOST_QUERY_RE.exec(rest)
+  if (bareQuery !== null) return bareQuery[0].length
+  let searchFrom = 0
+  while (searchFrom < rest.length) {
+    const at = rest.indexOf('@', searchFrom)
+    if (at === -1) break
+    const hostMatch = AT_HOST_RE.exec(rest.slice(at + 1))
+    if (hostMatch !== null) return at + 1 + hostMatch[0].length
+    searchFrom = at + 1
+  }
+  return 0
+}
+
 export function applyDefaultPoolParams(rawUrl: string): string {
   const schemeMatch = /^postgres(?:ql)?:\/\//iu.exec(rawUrl)
   if (schemeMatch === null) return rawUrl
   const schemeEnd = schemeMatch[0].length
   const rest = rawUrl.slice(schemeEnd)
-  // Locate the host/path start without reparsing userinfo through `new URL()`,
-  // which would treat an unencoded `#` in the password as a URL fragment.
-  const firstSlash = rest.indexOf('/')
-  const firstQuestion = rest.indexOf('?')
-  let hostStart = 0
-  if (firstSlash !== -1) {
-    const atBeforeSlash = rest.lastIndexOf('@', firstSlash)
-    if (atBeforeSlash !== -1) hostStart = atBeforeSlash + 1
-  } else if (firstQuestion !== -1) {
-    const atBeforeQuestion = rest.lastIndexOf('@', firstQuestion)
-    if (atBeforeQuestion !== -1) hostStart = atBeforeQuestion + 1
-  } else {
-    const lastAt = rest.lastIndexOf('@')
-    if (lastAt !== -1) hostStart = lastAt + 1
-  }
+  // Locate the authority end without reparsing userinfo through `new URL()`,
+  // preserving unencoded `#`, `?`, and `@` in passwords even on path-less URLs.
+  const authorityEnd = findAuthorityEnd(rest)
 
-  const queryStart = rest.indexOf('?', hostStart)
-  const hashStart = rest.indexOf('#', queryStart !== -1 ? queryStart : hostStart)
+  const queryStart = rest.indexOf('?', authorityEnd)
+  const hashStart = rest.indexOf('#', queryStart !== -1 ? queryStart : authorityEnd)
   const suffixStart = hashStart === -1 ? rawUrl.length : schemeEnd + hashStart
   const prefix = rawUrl.slice(0, suffixStart)
   const fragment = rawUrl.slice(suffixStart)

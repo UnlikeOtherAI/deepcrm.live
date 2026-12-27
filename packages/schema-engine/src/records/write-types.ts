@@ -77,6 +77,8 @@ export type CreateRecordInput = {
   data: Record<string, unknown>
   links?: readonly InlineLinkInput[]
   inlineLinkAuthorizer?: InlineLinkAuthorizer
+  authorizeLocked?: () => Promise<void>
+  resolvePolicyHints?: () => QueryPolicyHints | undefined
   reason?: string
   policyHints?: QueryPolicyHints
   writeGuard?: WriteGuardPolicy

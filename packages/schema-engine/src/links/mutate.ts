@@ -364,6 +364,7 @@ export async function unlinkRecords(
   rawFromRecordId: string,
   rawToRecordId: string,
   onResolved?: ResolvedLinkOperationHandler,
+  linkId?: string,
 ): Promise<LinkOperationResult> {
   await lockLinkTopology(tx, ctx.tenant.teamId);
   const relationType = relation(schema, relationSlug);
@@ -373,6 +374,7 @@ export async function unlinkRecords(
   const links = await tx.recordLink.findMany({
     where: {
       ...tenantWhere(ctx.tenant),
+      ...(linkId === undefined ? {} : { id: linkId.toLowerCase() }),
       relationTypeId: relationType.id,
       fromRecordId,
       toRecordId,

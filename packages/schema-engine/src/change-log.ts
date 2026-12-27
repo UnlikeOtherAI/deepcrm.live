@@ -83,7 +83,8 @@ export async function writeChangeRowsWithTeamState(
           updated_at = GREATEST(updated_at, clock_timestamp() AT TIME ZONE 'UTC')
       WHERE id = ${author.tenant.teamId}::uuid
         AND organization_id = ${author.tenant.organizationId}::uuid
-      RETURNING feed_seq, schema_version, active_webhook_count
+      RETURNING feed_seq, schema_version, active_webhook_count,
+                clock_timestamp() AT TIME ZONE 'UTC' AS occurred_at
     ),
     inserted AS (
       INSERT INTO record_changes (
@@ -114,7 +115,7 @@ export async function writeChangeRowsWithTeamState(
         r.reason,
         r.resulting_version,
         alloc.feed_seq - ${count}::bigint + r.ord,
-        clock_timestamp() AT TIME ZONE 'UTC'
+        alloc.occurred_at
       FROM alloc
       CROSS JOIN jsonb_to_recordset(${rowsJson}::jsonb) AS r(
         ord integer,

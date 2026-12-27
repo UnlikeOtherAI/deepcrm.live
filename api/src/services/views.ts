@@ -90,7 +90,7 @@ async function mutate<T>(
   let rejection: ServiceError | undefined
   try {
     return await deps.db.$transaction(async (tx) => {
-      const evaluator = await loadPolicyEvaluator(tx, ctx, [request])
+      const evaluator = await loadPolicyEvaluator(tx, ctx, [request], true)
       const decision = evaluator.evaluate(request)
       if (!permitted(decision)) {
         rejection = policyError(request, decision.requiresApproval)

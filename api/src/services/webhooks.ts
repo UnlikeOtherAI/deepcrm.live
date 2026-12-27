@@ -74,7 +74,7 @@ async function authorize(
     resourceType: 'webhook',
     action: 'admin',
     scopes: [{ scope: 'team', id: ctx.tenant.teamId }],
-  })
+  }, true)
   if (
     ctx.onBehalfOf?.role === 'owner'
     && decision.allowed

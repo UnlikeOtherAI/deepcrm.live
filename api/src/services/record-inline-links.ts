@@ -16,6 +16,7 @@ import {
 import { assertLinkPolicies, linkPolicyRequests } from './links.js'
 import { loadPolicyEvaluator, type PolicyEvaluator, type PolicyRequest } from './policy.js'
 import type { VisibleRecord } from './record-visibility.js'
+import { attributePolicies } from './record-write-authorization.js'
 
 type InlineLinkTx = Pick<Db, 'record' | 'policyRule'>
 
@@ -136,6 +137,7 @@ export async function reauthorizeAssertReplay(
   recordId: string,
   created: boolean,
   links: readonly InlineLinkInput[] | undefined,
+  data?: Record<string, unknown>,
 ): Promise<void> {
   const [record] = await visibleRecords(tx, ctx, [recordId])
   if (record === undefined) throw new ServiceError(ErrorCode.NOT_FOUND, 'Record not found')
@@ -145,12 +147,19 @@ export async function reauthorizeAssertReplay(
     { scope: 'record' as const, id: record.id },
   ]
   const action = created ? 'create' as const : 'edit' as const
-  const evaluator = await loadPolicyEvaluator(tx, ctx, [{ resourceType: 'record', action, scopes }], true)
-  const decision = evaluator.evaluate({ resourceType: 'record', action, scopes })
-  if (!decision.allowed || decision.requiresApproval) {
+  const requests: PolicyRequest[] = [
+    { resourceType: 'record', action, scopes },
+    ...(data === undefined ? [] : attributePolicies(schema, record.objectTypeId, data, scopes)),
+  ]
+  const evaluator = await loadPolicyEvaluator(tx, ctx, requests, true)
+  const decisions = requests.map((request) => ({ request, decision: evaluator.evaluate(request) }))
+  const denied = decisions.find(({ decision }) => !decision.allowed && !decision.requiresApproval)
+    ?? decisions.find(({ decision }) => !decision.allowed || decision.requiresApproval)
+  if (denied !== undefined) {
     asInlineLinkPolicyError(new ServiceError(
-      decision.requiresApproval ? ErrorCode.APPROVAL_REQUIRED : ErrorCode.POLICY_DENIED,
-      'Record operation is not permitted', { resource: 'record', action },
+      denied.decision.requiresApproval ? ErrorCode.APPROVAL_REQUIRED : ErrorCode.POLICY_DENIED,
+      'Record operation is not permitted',
+      { resource: denied.request.resourceType, action: denied.request.action },
     ))
   }
   await preflightInlineLinks(tx, ctx, schema, links, recordId, true)

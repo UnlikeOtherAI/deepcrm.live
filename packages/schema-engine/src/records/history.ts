@@ -166,7 +166,10 @@ function linkValueVisible(
   if (typeof from !== 'string' || typeof to !== 'string') {
     throw new ServiceError(ErrorCode.INTERNAL, 'Stored link endpoints are invalid')
   }
-  const related = from === recordId ? to : (to === recordId ? from : null)
+  const canonical = recordId.toLowerCase()
+  const fromLower = from.toLowerCase()
+  const toLower = to.toLowerCase()
+  const related = fromLower === canonical ? toLower : (toLower === canonical ? fromLower : null)
   return related !== null && options.visibleLinkedRecordIds.has(related)
 }
 
@@ -278,7 +281,7 @@ export async function recordAt(
 ): Promise<RecordAtResult> {
   if (Number.isNaN(at.getTime())) throw new ServiceError(ErrorCode.VALIDATION_FAILED, 'Invalid history time')
   const record = await tx.record.findFirst({
-    where: { ...tenantWhere(tenant), id: recordId },
+    where: { ...tenantWhere(tenant), id: recordId.toLowerCase() },
     select: { id: true, mergedIntoId: true },
   })
   if (record === null) throw notFound()
@@ -397,39 +400,35 @@ async function changeRelations(
 }
 
 export async function recordChangesByIds(
-  tx: HistoryTx,
-  tenant: TenantRef,
-  input: RecordChangesByIdsInput,
+  tx: HistoryTx, tenant: TenantRef, input: RecordChangesByIdsInput,
 ): Promise<readonly HistoricalChange[]> {
+  const canonicalRecordId = input.recordId.toLowerCase()
+  const canonicalIds = input.ids.map((id) => id.toLowerCase())
   if (
-    !Uuid.safeParse(input.recordId).success
-    || input.ids.length > 200
-    || new Set(input.ids).size !== input.ids.length
-    || input.ids.some((id) => !Uuid.safeParse(id).success)
+    !Uuid.safeParse(canonicalRecordId).success
+    || canonicalIds.length > 200
+    || new Set(canonicalIds).size !== canonicalIds.length
+    || canonicalIds.some((id) => !Uuid.safeParse(id).success)
   ) {
     throw new ServiceError(ErrorCode.VALIDATION_FAILED, 'History change ids are invalid')
   }
-  if (input.ids.length === 0) return []
+  if (canonicalIds.length === 0) return []
   const [summary, rows] = await Promise.all([
     tx.record.findFirst({
-      where: { ...tenantWhere(tenant), id: input.recordId },
+      where: { ...tenantWhere(tenant), id: canonicalRecordId },
       select: { id: true, displayName: true, objectType: { select: { slug: true } } },
     }),
     tx.recordChange.findMany({
-      where: {
-        ...tenantWhere(tenant), recordId: input.recordId, id: { in: [...input.ids] },
-      },
+      where: { ...tenantWhere(tenant), recordId: canonicalRecordId, id: { in: canonicalIds } },
     }),
   ])
   if (summary === null) throw notFound()
   const relations = await changeRelations(tx, tenant, rows)
-  const rowsById = new Map(rows.map((row) => [row.id, row]))
-  return input.ids.map((id) => {
+  const rowsById = new Map(rows.map((row) => [row.id.toLowerCase(), row]))
+  return canonicalIds.map((id) => {
     const row = rowsById.get(id)
-    if (row === undefined) {
-      throw new ServiceError(ErrorCode.INTERNAL, 'Timeline change is missing')
-    }
-    return serializeChange(row, input.recordId, summary, relations, input)
+    if (row === undefined) throw new ServiceError(ErrorCode.INTERNAL, 'Timeline change is missing')
+    return serializeChange(row, canonicalRecordId, summary, relations, input)
   })
 }
 
@@ -440,20 +439,22 @@ function relatedRecordIdFromRow(row: HistoryRow, recordId: string): string | nul
   const from = Reflect.get(value, 'from_record_id')
   const to = Reflect.get(value, 'to_record_id')
   if (typeof from !== 'string' || typeof to !== 'string') return null
-  return from === recordId ? to : (to === recordId ? from : null)
+  const canonical = recordId.toLowerCase()
+  const fromLower = from.toLowerCase()
+  const toLower = to.toLowerCase()
+  return fromLower === canonical ? toLower : (toLower === canonical ? fromLower : null)
 }
 
 export async function recordHistory(
-  tx: HistoryTx,
-  tenant: TenantRef,
-  input: RecordHistoryInput,
+  tx: HistoryTx, tenant: TenantRef, input: RecordHistoryInput,
 ): Promise<RecordHistoryPage> {
+  const canonicalRecordId = input.recordId.toLowerCase()
   const limit = input.limit ?? 50
   if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
     throw new ServiceError(ErrorCode.VALIDATION_FAILED, 'History limit is invalid')
   }
   const summary = input.preloadedSummary ?? await tx.record.findFirst({
-    where: { ...tenantWhere(tenant), id: input.recordId },
+    where: { ...tenantWhere(tenant), id: canonicalRecordId },
     select: { id: true, displayName: true, objectType: { select: { slug: true } } },
   })
   if (summary === null) throw notFound()
@@ -461,7 +462,7 @@ export async function recordHistory(
   const rows = await tx.recordChange.findMany({
     where: {
       ...tenantWhere(tenant),
-      recordId: input.recordId,
+      recordId: canonicalRecordId,
       ...(input.attributes === undefined ? {} : { attributeSlug: { in: [...input.attributes] } }),
       ...(after === undefined ? {} : {
         OR: [
@@ -480,7 +481,7 @@ export async function recordHistory(
   if (input.visibleLinkedRecordIds === undefined && input.resolveVisibleLinkedRecordIds !== undefined) {
     const relatedIds: string[] = []
     for (const row of page) {
-      const related = relatedRecordIdFromRow(row, input.recordId)
+      const related = relatedRecordIdFromRow(row, canonicalRecordId)
       if (related !== null) relatedIds.push(related)
     }
     const visibleLinked = relatedIds.length === 0
@@ -490,7 +491,7 @@ export async function recordHistory(
   }
   const last = page.at(-1)
   return {
-    changes: page.map((row) => serializeChange(row, input.recordId, summary, relations, visibilityOptions)),
+    changes: page.map((row) => serializeChange(row, canonicalRecordId, summary, relations, visibilityOptions)),
     next: rows.length > limit && last !== undefined ? cursor(last) : null,
   }
 }

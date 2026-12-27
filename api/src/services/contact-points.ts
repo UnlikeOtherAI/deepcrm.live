@@ -32,7 +32,15 @@ import { loadPolicyEvaluator, type PolicyEvaluator, type PolicyRequest, type Pol
 import { recordBoundary } from './record-boundary.js'
 import { enqueueRecordMutationEffects } from './record-mutation-effects.js'
 import { requireVisibleRecord } from './record-visibility.js'
-import { authorizeRecordWrite, recordAuditMetadata, recordPolicy, recordScopes } from './record-write-authorization.js'
+import {
+  assertDeferredRecordWrite,
+  authorizeRecordWrite,
+  DeferredRecordPolicyError,
+  recordAuditMetadata,
+  recordPolicy,
+  recordScopes,
+  writeRecordDeniedAudit,
+} from './record-write-authorization.js'
 
 const TOOL = 'crm_contact_point_set'
 type ReadDb = Pick<Db, 'recordContactPoint' | 'record'>
@@ -199,29 +207,46 @@ export async function setContactPoint(
   const attribute = contactAttribute(objectType, input.attribute)
   const scopes = recordScopes(ctx, visible)
   const descriptor = { tool: TOOL, reason: input.reason, resourceId: visible.id }
-  await authorizeRecordWrite(deps, ctx, descriptor, [
+  const requests = [
     recordPolicy('edit', scopes), attributeRequest(scopes, attribute), contactPointRequest(scopes, attribute),
-  ], evaluator)
-  return recordBoundary(deps.db, deps.ids, ctx, () => deps.db.$transaction(async (tx) => {
-    await lockLinkTopology(tx, ctx.tenant.teamId)
-    const result = await changeContactPoint(tx, ctx, schema, {
-      recordId: visible.id, attribute, value: input.value, action: input.action, note: input.note ?? null,
-      reason: input.reason ?? null,
-      ...(input.expected_version === undefined ? {} : { expectedVersion: input.expected_version }),
-    }, deps.linkWriter)
-    if (result.sequences.length > 0) {
-      await enqueueRecordMutationEffects(tx, ctx, result.sequences, result.touchedRecordIds)
-      await deps.writeAudit(tx, {
-        organizationId: ctx.tenant.organizationId, teamId: ctx.tenant.teamId,
-        actorType: ctx.actor.type, actorId: ctx.actor.id, onBehalfOf: requireOnBehalfOf(ctx).uoaUserId,
-        action: TOOL, resourceType: 'record', resourceId: visible.id, outcome: 'success', reason: input.reason ?? null,
-        metadata: { ...recordAuditMetadata(ctx), contact_point: { attribute: attribute.slug, action: input.action } },
-        requestId: ctx.requestId, ipAddress: null, userAgent: null,
-      })
+  ]
+  await authorizeRecordWrite(deps, ctx, descriptor, requests, evaluator)
+  return recordBoundary(deps.db, deps.ids, ctx, async () => {
+    try {
+      return await deps.db.$transaction(async (tx) => {
+        await lockLinkTopology(tx, ctx.tenant.teamId)
+        const txEvaluator = await loadPolicyEvaluator(tx, ctx, requests, true)
+        assertDeferredRecordWrite(txEvaluator, requests, descriptor)
+        const result = await changeContactPoint(tx, ctx, schema, {
+          recordId: visible.id, attribute, value: input.value, action: input.action, note: input.note ?? null,
+          reason: input.reason ?? null,
+          ...(input.expected_version === undefined ? {} : { expectedVersion: input.expected_version }),
+        }, deps.linkWriter)
+        if (result.sequences.length > 0) {
+          await enqueueRecordMutationEffects(tx, ctx, result.sequences, result.touchedRecordIds)
+          await deps.writeAudit(tx, {
+            organizationId: ctx.tenant.organizationId, teamId: ctx.tenant.teamId,
+            actorType: ctx.actor.type, actorId: ctx.actor.id, onBehalfOf: requireOnBehalfOf(ctx).uoaUserId,
+            action: TOOL, resourceType: 'record', resourceId: visible.id, outcome: 'success',
+            reason: input.reason ?? null,
+            metadata: {
+              ...recordAuditMetadata(ctx),
+              contact_point: { attribute: attribute.slug, action: input.action },
+            },
+            requestId: ctx.requestId, ipAddress: null, userAgent: null,
+          })
+        }
+        const read = await view(tx, ctx, objectType, visible.id, scopes, txEvaluator, attribute)
+        const [after] = read.attributes
+        if (after === undefined) throw new ServiceError(ErrorCode.INTERNAL, 'Contact attribute is missing')
+        return { record_id: visible.id, version: read.version, attribute: after }
+      }, { timeout: 30_000 })
+    } catch (error) {
+      if (error instanceof DeferredRecordPolicyError) {
+        await writeRecordDeniedAudit(deps, ctx, error.descriptor ?? descriptor)
+        throw error.causeError
+      }
+      throw error
     }
-    const read = await view(tx, ctx, objectType, visible.id, scopes, evaluator, attribute)
-    const [after] = read.attributes
-    if (after === undefined) throw new ServiceError(ErrorCode.INTERNAL, 'Contact attribute is missing')
-    return { record_id: visible.id, version: read.version, attribute: after }
-  }, { timeout: 30_000 }))
+  })
 }

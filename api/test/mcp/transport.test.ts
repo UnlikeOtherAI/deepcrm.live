@@ -248,5 +248,19 @@ describe('streamable HTTP MCP transport', () => {
       id: 99,
       error: { code: -32602 },
     })
+
+    for (const method of ['tools/list', 'resources/list', 'resources/templates/list', 'prompts/list']) {
+      const badCursor = await fetch(serverUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 100, method, params: { cursor: 123 } }),
+      })
+      expect(badCursor.status).toBe(200)
+      expect(await readSseEnvelope(badCursor)).toMatchObject({
+        jsonrpc: '2.0',
+        id: 100,
+        error: { code: -32602 },
+      })
+    }
   })
 })

@@ -9,6 +9,7 @@ import {
   JSONRPCResultResponseSchema,
   LATEST_PROTOCOL_VERSION,
   McpError,
+  PaginatedRequestParamsSchema,
   ReadResourceRequestParamsSchema,
   SUPPORTED_PROTOCOL_VERSIONS,
   type Result,
@@ -212,6 +213,12 @@ function handleInitialize(
   )
 }
 
+function assertValidListParams(method: string, params: Record<string, unknown> | undefined): void {
+  if (params !== undefined && !PaginatedRequestParamsSchema.safeParse(params).success) {
+    throw new McpError(McpErrorCode.InvalidParams, `Invalid ${method} parameters`)
+  }
+}
+
 async function dispatchMethod(
   method: string,
   params: Record<string, unknown> | undefined,
@@ -226,6 +233,7 @@ async function dispatchMethod(
 
   switch (method) {
     case 'tools/list':
+      assertValidListParams(method, params)
       return renderToolsListSse(exposure, deps.version, id)
 
     case 'tools/call': {
@@ -267,6 +275,7 @@ async function dispatchMethod(
 
     case 'resources/list':
       if (exposure.kind !== 'all') throw new McpError(McpErrorCode.MethodNotFound, 'Method not found')
+      assertValidListParams(method, params)
       return cachedStaticSse(
         `resources/list:${deps.version}`,
         id,
@@ -275,6 +284,7 @@ async function dispatchMethod(
 
     case 'resources/templates/list':
       if (exposure.kind !== 'all') throw new McpError(McpErrorCode.MethodNotFound, 'Method not found')
+      assertValidListParams(method, params)
       return cachedStaticSse(
         `resources/templates/list:${deps.version}`,
         id,
@@ -293,6 +303,7 @@ async function dispatchMethod(
 
     case 'prompts/list':
       if (exposure.kind !== 'all') throw new McpError(McpErrorCode.MethodNotFound, 'Method not found')
+      assertValidListParams(method, params)
       return cachedStaticSse(
         `prompts/list:${deps.version}`,
         id,

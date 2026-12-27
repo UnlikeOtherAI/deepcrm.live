@@ -12,7 +12,8 @@ import { canonicalJsonValue } from './json.js'
 import { planRecordMetadata, replaceVisibilityGrants, requestedVisibility } from './metadata.js'
 import { enforceWriteGuard } from './write-guard.js'
 import {
-  lockKeys, lockLinkTopology, lockRecords, lockTopologyAndRecords, lockTopologySharedAndRecords,
+  lockKeys, lockLinkTopology, lockLinkTopologyShared, lockRecords,
+  lockTopologyAndRecords, lockTopologySharedAndRecords,
 } from './locks.js'
 import {
   findMatches, matchingInputsChanged, matchingRulesNeedLinks, refreshMatchingRecords,
@@ -27,29 +28,15 @@ import { linkRecords } from '../links/mutate.js'
 import type { LoadedObjectType, LoadedSchema } from '../schema/load.js'
 import type { RecordTx } from '../schema/tx.js'
 import type {
-  AssertRecordInput,
-  AssertResolvedActionHandler,
-  CreateRecordInput,
-  InlineLinkInput,
-  LinkWriteResult,
-  LinkWriter,
-  RecordData,
-  RecordWriteResult,
-  StoredRecordRow,
-  UpdateRecordInput,
+  AssertRecordInput, AssertResolvedActionHandler, CreateRecordInput, InlineLinkAuthorizer,
+  InlineLinkInput, LinkWriteResult, LinkWriter, RecordData, RecordWriteResult,
+  StoredRecordRow, UpdateRecordInput,
 } from './write-types.js'
 
 export type {
-  AssertRecordInput,
-  AssertResolvedAction,
-  AssertResolvedActionHandler,
-  CreateRecordInput,
-  InlineLinkAuthorizer,
-  InlineLinkInput,
-  LinkWriteResult,
-  LinkWriter,
-  RecordWriteResult,
-  UpdateRecordInput,
+  AssertRecordInput, AssertResolvedAction, AssertResolvedActionHandler, CreateRecordInput,
+  InlineLinkAuthorizer, InlineLinkInput, LinkWriteResult, LinkWriter,
+  RecordWriteResult, UpdateRecordInput,
 } from './write-types.js'
 
 type Data = RecordData
@@ -193,15 +180,50 @@ function inputMayMutateLinks(
   return false
 }
 
+function createMayMutateLinks(
+  schema: LoadedSchema, objectSlug: string,
+  inputData: Record<string, unknown>, directLinks: readonly InlineLinkInput[] | undefined,
+): boolean {
+  if (inputMayMutateLinks(schema, inputData, directLinks)) return true
+  const objectType = schema.objectTypesBySlug.get(objectSlug)
+  return objectType !== undefined && objectType.attributes.some(
+    (attr) => attr.archivedAt === null && attr.type === 'record_reference' && attr.defaultValue !== null,
+  )
+}
+
+async function applyInlineLinks(
+  tx: RecordTx, ctx: ActorContext, schema: LoadedSchema, fromRecordId: string,
+  links: readonly InlineLinkInput[] | undefined, inlineLinkAuthorizer: InlineLinkAuthorizer | undefined,
+): Promise<LinkWriteResult[]> {
+  if (links === undefined || links.length === 0) return []
+  const results: LinkWriteResult[] = []
+  for (const link of links) {
+    const result = await linkRecords(tx, ctx, schema, {
+      relationType: link.relationType, fromRecordId, toRecordId: link.toRecordId,
+      ...(link.data === undefined ? {} : { data: link.data }),
+      ...(link.label === undefined ? {} : { label: link.label }),
+    }, inlineLinkAuthorizer === undefined ? undefined : (resolved) => inlineLinkAuthorizer(resolved, link))
+    results.push({ changes: result.changes, touchedRecordIds: result.touchedRecordIds })
+  }
+  return results
+}
+
 async function prepareCreate(
   tx: RecordTx, ctx: ActorContext, schema: LoadedSchema, input: CreateRecordInput, linkWriter: LinkWriter,
   alreadyLockedTopology = true,
 ): Promise<PreparedCreate> {
+  if (!alreadyLockedTopology) {
+    if (createMayMutateLinks(schema, input.objectType, input.data, input.links)) {
+      await lockLinkTopology(tx, ctx.tenant.teamId)
+    } else {
+      await lockLinkTopologyShared(tx, ctx.tenant.teamId)
+    }
+  }
+  if (input.authorizeLocked !== undefined) await input.authorizeLocked()
   const objectType = object(schema, input.objectType)
   await enforceWriteGuard(tx, ctx, input, null, true, input.writeGuard)
   const validated = validateRecordData(schema, objectType, {}, input.data, 'create')
   const hasLinks = validated.linkOps.length > 0 || (input.links?.length ?? 0) > 0
-  if (hasLinks && !alreadyLockedTopology) await lockLinkTopology(tx, ctx.tenant.teamId)
   const validatedData = validated.data
   const displayName = computeDisplayName(schema, objectType, validatedData)
   const record = await tx.record.create({
@@ -217,18 +239,7 @@ async function prepareCreate(
   const projected = validated.linkOps.length === 0
     ? { changes: [], touchedRecordIds: [] }
     : await linkWriter.apply(tx, ctx, schema, record.id, validated.linkOps)
-  const direct = await Promise.all((input.links ?? []).map(async (link) => {
-    const result = await linkRecords(tx, ctx, schema, {
-      relationType: link.relationType, fromRecordId: record.id, toRecordId: link.toRecordId,
-      ...(link.data === undefined ? {} : { data: link.data }),
-      ...(link.label === undefined ? {} : { label: link.label }),
-    }, input.inlineLinkAuthorizer === undefined ? undefined : (resolved) => {
-      const authorizer = input.inlineLinkAuthorizer
-      if (authorizer === undefined) throw new ServiceError(ErrorCode.INTERNAL, 'Inline link authorizer is missing')
-      return authorizer(resolved, link)
-    })
-    return { changes: result.changes, touchedRecordIds: result.touchedRecordIds }
-  }))
+  const direct = await applyInlineLinks(tx, ctx, schema, record.id, input.links, input.inlineLinkAuthorizer)
   const links = combineLinks([projected, ...direct])
   const preloadedSource: FinalMatchingRecord | undefined = hasLinks
     ? undefined
@@ -243,11 +254,8 @@ async function prepareCreate(
     : record
   if (current === null) throw new ServiceError(ErrorCode.NOT_FOUND, 'Record not found')
   return {
-    record: current,
-    canonicalData: validatedData,
-    changes: createChanges(validatedData, record.id),
-    links,
-    preloadedSource,
+    record: current, canonicalData: validatedData, changes: createChanges(validatedData, record.id),
+    links, preloadedSource,
   }
 }
 
@@ -260,7 +268,7 @@ export async function createRecord(
   )
   const duplicates = await matchingDuplicates(
     tx, ctx, schema, prepared.record.objectTypeId, prepared.record.id,
-    prepared.preloadedSource, input.policyHints, true,
+    prepared.preloadedSource, input.resolvePolicyHints?.() ?? input.policyHints, true,
   )
   return { ...result, duplicates }
 }
@@ -325,18 +333,7 @@ async function updateRecordInternal(
   const projected = validated.linkOps.length === 0
     ? { changes: [], touchedRecordIds: [] }
     : await linkWriter.apply(tx, ctx, schema, record.id, validated.linkOps)
-  const direct = await Promise.all((input.links ?? []).map(async (link) => {
-    const result = await linkRecords(tx, ctx, schema, {
-      relationType: link.relationType, fromRecordId: record.id, toRecordId: link.toRecordId,
-      ...(link.data === undefined ? {} : { data: link.data }),
-      ...(link.label === undefined ? {} : { label: link.label }),
-    }, input.inlineLinkAuthorizer === undefined ? undefined : (resolved) => {
-      const authorizer = input.inlineLinkAuthorizer
-      if (authorizer === undefined) throw new ServiceError(ErrorCode.INTERNAL, 'Inline link authorizer is missing')
-      return authorizer(resolved, link)
-    })
-    return { changes: result.changes, touchedRecordIds: result.touchedRecordIds }
-  }))
+  const direct = await applyInlineLinks(tx, ctx, schema, record.id, input.links, input.inlineLinkAuthorizer)
   const links = combineLinks([projected, ...direct])
   if (needsSavepoint && links.changes.length === 0 && links.touchedRecordIds.length === 0) {
     await tx.$executeRaw`ROLLBACK TO SAVEPOINT record_update`
@@ -410,6 +407,15 @@ async function resolveAssertMatches(
   return { existingId, otherIds: [...otherIds].sort() }
 }
 
+function assertUpdateInput(recordId: string, input: AssertRecordInput): UpdateRecordInput {
+  return {
+    recordId, data: input.data, links: input.links, inlineLinkAuthorizer: input.inlineLinkAuthorizer,
+    owner: input.owner, visibility: input.visibility, visibleTo: input.visibleTo, origin: input.origin,
+    expectedVersion: input.expectedVersion, reason: input.reason,
+    policyHints: input.resolvePolicyHints?.() ?? input.policyHints, writeGuard: input.writeGuard,
+  }
+}
+
 export async function assertRecord(
   tx: RecordTx,
   ctx: ActorContext,
@@ -453,13 +459,7 @@ export async function assertRecord(
   }
   if (initial.existingId !== null) {
     await onResolved({ action: 'edit', objectTypeId: objectType.id, recordId: initial.existingId })
-    return updateRecordInternal(tx, ctx, schema, {
-      recordId: initial.existingId, data: input.data, links: input.links,
-      inlineLinkAuthorizer: input.inlineLinkAuthorizer,
-      owner: input.owner, visibility: input.visibility, visibleTo: input.visibleTo, origin: input.origin,
-      expectedVersion: input.expectedVersion, reason: input.reason,
-      policyHints: input.policyHints, writeGuard: input.writeGuard,
-    }, linkWriter, true, true)
+    return updateRecordInternal(tx, ctx, schema, assertUpdateInput(initial.existingId, input), linkWriter, true, true)
   }
   await onResolved({ action: 'create', objectTypeId: objectType.id, recordId: null })
   await tx.$executeRaw`SAVEPOINT assert_create`
@@ -469,7 +469,8 @@ export async function assertRecord(
       tx, ctx, prepared.record, prepared.changes, true, prepared.links, input.reason, prepared.canonicalData,
     )
     const duplicates = await matchingDuplicates(
-      tx, ctx, schema, objectType.id, prepared.record.id, prepared.preloadedSource, input.policyHints, true,
+      tx, ctx, schema, objectType.id, prepared.record.id, prepared.preloadedSource,
+      input.resolvePolicyHints?.() ?? input.policyHints, true,
     )
     await tx.$executeRaw`RELEASE SAVEPOINT assert_create`
     return { ...created, duplicates }
@@ -484,12 +485,6 @@ export async function assertRecord(
     }
     if (retried.existingId === null) throw error
     await onResolved({ action: 'edit', objectTypeId: objectType.id, recordId: retried.existingId })
-    return updateRecordInternal(tx, ctx, schema, {
-      recordId: retried.existingId, data: input.data, links: input.links,
-      inlineLinkAuthorizer: input.inlineLinkAuthorizer,
-      owner: input.owner, visibility: input.visibility, visibleTo: input.visibleTo, origin: input.origin,
-      expectedVersion: input.expectedVersion, reason: input.reason,
-      policyHints: input.policyHints, writeGuard: input.writeGuard,
-    }, linkWriter, true, true)
+    return updateRecordInternal(tx, ctx, schema, assertUpdateInput(retried.existingId, input), linkWriter, true, true)
   }
 }

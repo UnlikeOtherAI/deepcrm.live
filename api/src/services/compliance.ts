@@ -116,7 +116,7 @@ async function authorizeSuppression(
     resourceType: 'suppression',
     action,
     scopes: [{ scope: 'team', id: ctx.tenant.teamId }],
-  })
+  }, action !== 'view')
   if (decision.allowed && (!decision.requiresApproval || approval !== undefined)) return
   if (action !== 'view') {
     await deps.db.$transaction((tx) => audit(deps, tx, ctx, tool, 'denied', {}))

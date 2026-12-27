@@ -15,7 +15,8 @@ import { enqueueRecordMutationEffects } from './record-mutation-effects.js'
 import { checkPolicy } from './policy.js'
 import { requireVisibleRecord } from './record-visibility.js'
 
-type ErasureTx = RecordTx & QueueEnqueueTx & Pick<Db, 'recordSearch' | 'suppressionEntry' | 'webhook' | 'list'>
+type ErasureTx = RecordTx & QueueEnqueueTx
+  & Pick<Db, 'recordSearch' | 'suppressionEntry' | 'webhook' | 'list' | 'policyRule'>
 export type RecordEraseOutput = Pick<EraseResult, 'erased' | 'suppressed'>
 
 async function deniedAudit(deps: AppDeps, ctx: ActorContext, recordId: string): Promise<void> {
@@ -42,7 +43,7 @@ async function authorize(
   ctx: ActorContext,
   input: EraseInput,
   approval?: ApprovalConsumption,
-): Promise<void> {
+): Promise<{ id: string; objectTypeId: string }> {
   const record = await requireVisibleRecord(deps.db, ctx, input.id)
   if (ctx.onBehalfOf?.role !== 'owner') {
     await deniedAudit(deps, ctx, record.id)
@@ -56,8 +57,8 @@ async function authorize(
       { scope: 'object_type', id: record.objectTypeId },
       { scope: 'record', id: record.id },
     ],
-  })
-  if (decision.allowed && (!decision.requiresApproval || approval !== undefined)) return
+  }, true)
+  if (decision.allowed && (!decision.requiresApproval || approval !== undefined)) return record
   await deniedAudit(deps, ctx, record.id)
   throw new ServiceError(
     decision.requiresApproval ? ErrorCode.APPROVAL_REQUIRED : ErrorCode.POLICY_DENIED,
@@ -81,29 +82,51 @@ export async function eraseCrmRecord(
   input: EraseInput,
   approval?: ApprovalConsumption,
 ): Promise<RecordEraseOutput> {
-  await authorize(deps, ctx, input, approval)
+  const record = await authorize(deps, ctx, input, approval)
   const schema = await loadSchema(deps.db, ctx.tenant)
-  return deps.db.$transaction(async (tx) => {
-    const serviceTx: ErasureTx = tx
-    await approval?.consume(serviceTx)
-    const result = await eraseRecord(serviceTx, ctx, schema, input)
-    await enqueueRecordMutationEffects(serviceTx, ctx, result.sequences, result.touchedRecordIds)
-    await deps.writeAudit(serviceTx, {
-      organizationId: ctx.tenant.organizationId,
-      teamId: ctx.tenant.teamId,
-      actorType: ctx.actor.type,
-      actorId: ctx.actor.id,
-      onBehalfOf: onBehalfOfUserId(ctx),
-      action: 'crm_record_erase',
-      resourceType: 'record',
-      resourceId: input.id,
-      outcome: 'success',
-      reason: input.reason,
-      metadata: auditMetadata(ctx, result),
-      requestId: ctx.requestId,
-      ipAddress: null,
-      userAgent: null,
+  try {
+    return await deps.db.$transaction(async (tx) => {
+      const serviceTx: ErasureTx = tx
+      const txDecision = await checkPolicy(serviceTx, ctx, {
+        resourceType: 'record',
+        action: 'erase',
+        scopes: [
+          { scope: 'team', id: ctx.tenant.teamId },
+          { scope: 'object_type', id: record.objectTypeId },
+          { scope: 'record', id: record.id },
+        ],
+      }, true)
+      if (!txDecision.allowed || (txDecision.requiresApproval && approval === undefined)) {
+        throw new ServiceError(
+          txDecision.requiresApproval ? ErrorCode.APPROVAL_REQUIRED : ErrorCode.POLICY_DENIED,
+          'Record erasure is not permitted',
+        )
+      }
+      await approval?.consume(serviceTx)
+      const result = await eraseRecord(serviceTx, ctx, schema, input)
+      await enqueueRecordMutationEffects(serviceTx, ctx, result.sequences, result.touchedRecordIds)
+      await deps.writeAudit(serviceTx, {
+        organizationId: ctx.tenant.organizationId,
+        teamId: ctx.tenant.teamId,
+        actorType: ctx.actor.type,
+        actorId: ctx.actor.id,
+        onBehalfOf: onBehalfOfUserId(ctx),
+        action: 'crm_record_erase',
+        resourceType: 'record',
+        resourceId: input.id,
+        outcome: 'success',
+        reason: input.reason,
+        metadata: auditMetadata(ctx, result),
+        requestId: ctx.requestId,
+        ipAddress: null,
+        userAgent: null,
+      })
+      return { erased: result.erased, suppressed: result.suppressed }
     })
-    return { erased: result.erased, suppressed: result.suppressed }
-  })
+  } catch (error) {
+    if (error instanceof ServiceError && (
+      error.code === ErrorCode.POLICY_DENIED || error.code === ErrorCode.APPROVAL_REQUIRED
+    )) await deniedAudit(deps, ctx, record.id)
+    throw error
+  }
 }

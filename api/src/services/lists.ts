@@ -110,7 +110,7 @@ async function mutate<T>(
   let rejection: ServiceError | undefined
   try {
     return await deps.db.$transaction(async (tx) => {
-      const evaluator = await loadPolicyEvaluator(tx, ctx, requests)
+      const evaluator = await loadPolicyEvaluator(tx, ctx, requests, true)
       const decisions = requests.map((request) => ({ request, decision: evaluator.evaluate(request) }))
       const denied = decisions.find(({ decision }) => !decision.allowed && !decision.requiresApproval)
         ?? decisions.find(({ decision }) => !decision.allowed || decision.requiresApproval)
@@ -339,7 +339,7 @@ export async function addListEntries(
   return recordBoundary(deps.db, deps.ids, ctx, async () => {
     const [schema, list] = await activeList(deps, ctx, input.list)
     if (list.kind === 'dynamic') failure(ErrorCode.SCHEMA_CONFLICT, 'Dynamic lists do not accept manual entries')
-    const ids = input.entries.map((entry) => entry.recordId)
+    const ids = input.entries.map((entry) => entry.recordId.toLowerCase())
     if (new Set(ids).size !== ids.length) {
       throw new ServiceError(ErrorCode.VALIDATION_FAILED, 'List entries contain duplicate record ids')
     }
@@ -361,7 +361,8 @@ export async function addListEntries(
       `
       const start = (maximum[0]?.position ?? -1) + 1
       const created = await tx.listEntry.createMany({ data: input.entries.map((entry, index) => ({
-        listId: list.id, recordId: entry.recordId, data: data[index] ?? {}, position: start + index,
+        listId: list.id, recordId: ids[index] ?? entry.recordId.toLowerCase(),
+        data: data[index] ?? {}, position: start + index,
       })), skipDuplicates: true })
       if (created.count > 0) await audit(deps, tx, ctx, 'crm_list_add', 'list', list.id, 'success')
       return created.count
@@ -376,14 +377,15 @@ export async function removeListEntries(
   return recordBoundary(deps.db, deps.ids, ctx, async () => {
     const [, list] = await activeList(deps, ctx, listSlug)
     if (list.kind === 'dynamic') failure(ErrorCode.SCHEMA_CONFLICT, 'Dynamic lists do not accept manual entries')
-    const records = await requireVisibleRecordsOrdered(deps, ctx, recordIds)
+    const normalizedIds = recordIds.map((id) => id.toLowerCase())
+    const records = await requireVisibleRecordsOrdered(deps, ctx, normalizedIds)
     const removed = await mutate(deps, ctx, 'crm_list_remove', list.id,
       entryWriteRequests(ctx, list, records, []), async (tx) => {
       const count = await tx.$executeRaw`
         DELETE FROM list_entries le USING lists l
         WHERE le.list_id = l.id AND l.id = ${list.id}::uuid
           AND l.organization_id = ${ctx.tenant.organizationId}::uuid
-          AND l.team_id = ${ctx.tenant.teamId}::uuid AND le.record_id = ANY(${[...recordIds]}::uuid[])
+          AND l.team_id = ${ctx.tenant.teamId}::uuid AND le.record_id = ANY(${normalizedIds}::uuid[])
       `
       if (count > 0) await audit(deps, tx, ctx, 'crm_list_remove', 'list', list.id, 'success')
       return count

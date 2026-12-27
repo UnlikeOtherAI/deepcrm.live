@@ -41,6 +41,17 @@ export function lockLinkTopology(tx: RecordTx, teamId: string): Promise<void> {
   return lock(tx, LINK_TOPOLOGY_LOCK_NAMESPACE, teamId, ['topology'])
 }
 
+/**
+ * Acquires a SHARED link topology lock so concurrent link-free writes proceed
+ * in parallel while still serializing against exclusive topology operations
+ * (links, lifecycle cascades, and matching-rule generation activation).
+ */
+export async function lockLinkTopologyShared(tx: RecordTx, teamId: string): Promise<void> {
+  await tx.$executeRaw`
+    SELECT pg_advisory_xact_lock_shared(${LINK_TOPOLOGY_LOCK_NAMESPACE}::integer, hashtext(${`${teamId}:topology`}))
+  `
+}
+
 /** Acquires the link topology lock first, then sorted record locks in one round-trip. */
 export async function lockTopologyAndRecords(
   tx: RecordTx,

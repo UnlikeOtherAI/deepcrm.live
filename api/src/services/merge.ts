@@ -95,11 +95,12 @@ function scopes(
 async function authorizeMerge(
   db: Pick<Db, 'policyRule'>, ctx: ActorContext,
   objectTypeId: string, recordIds: readonly string[],
+  bypassCache = false,
 ): Promise<void> {
   const request: PolicyRequest = {
     resourceType: 'merge', action: 'merge', scopes: scopes(ctx, objectTypeId, recordIds),
   }
-  const evaluator = await loadPolicyEvaluator(db, ctx, [request])
+  const evaluator = await loadPolicyEvaluator(db, ctx, [request], bypassCache)
   const decision = evaluator.evaluate(request)
   if (decision.allowed && !decision.requiresApproval) return
   throw new ServiceError(
@@ -126,7 +127,7 @@ async function authorizeAttributes(
         }]
       : []
   })
-  const evaluator = await loadPolicyEvaluator(tx, ctx, requests)
+  const evaluator = await loadPolicyEvaluator(tx, ctx, requests, true)
   for (const request of requests) {
     const decision = evaluator.evaluate(request)
     if (decision.allowed && !decision.requiresApproval) continue
@@ -140,7 +141,7 @@ async function authorizeAttributes(
 async function visibleMergeSet(
   deps: AppDeps, ctx: ActorContext, input: MergeRecordsInput,
 ): Promise<{ ids: string[]; objectTypeId: string }> {
-  const ids = [input.survivorId, ...input.mergedIds]
+  const ids = [input.survivorId, ...input.mergedIds].map((id) => id.toLowerCase())
   if (new Set(ids).size !== ids.length) {
     throw new ServiceError(ErrorCode.VALIDATION_FAILED, 'Merge record ids must be distinct')
   }
@@ -166,10 +167,14 @@ export async function mergeRecords(
       return await deps.db.$transaction(async (tx) => {
         const serviceTx: MergeServiceTx = tx
         await approval?.consume(serviceTx)
+        await authorizeMerge(serviceTx, ctx, visible.objectTypeId, visible.ids, true)
+        const fieldChoices = input.fieldChoices === undefined
+          ? undefined
+          : Object.fromEntries(Object.entries(input.fieldChoices).map(([k, v]) => [k, v.toLowerCase()]))
         const result = await executeMerge(serviceTx, ctx, schema, {
-          survivorId: input.survivorId,
-          mergedIds: input.mergedIds,
-          ...(input.fieldChoices === undefined ? {} : { fieldChoices: input.fieldChoices }),
+          survivorId: input.survivorId.toLowerCase(),
+          mergedIds: input.mergedIds.map((id) => id.toLowerCase()),
+          ...(fieldChoices === undefined ? {} : { fieldChoices }),
           reason: input.reason,
         }, (plan) => authorizeAttributes(serviceTx, ctx, schema, visible.ids, plan))
         await enqueueRecordMutationEffects(
@@ -239,11 +244,11 @@ async function visibleUnmergeMarker(
 }
 
 async function presentConflict(
-  deps: AppDeps, ctx: ActorContext, conflict: UnmergeConflict,
+  tx: Pick<Db, 'record'>, ctx: ActorContext, conflict: UnmergeConflict,
 ): Promise<UnmergeRecordsResult['conflicts'][number]> {
   const holderVisible = conflict.heldBy === undefined
     ? false
-    : await findVisibleRecord(deps.db, ctx, conflict.heldBy) !== null
+    : await findVisibleRecord(tx, ctx, conflict.heldBy) !== null
   return {
     kind: conflict.kind,
     ...(conflict.attribute === undefined ? {} : { attribute: conflict.attribute }),
@@ -263,6 +268,7 @@ export async function unmergeRecords(
       const schema = await loadSchema(deps.db, ctx.tenant)
       return await deps.db.$transaction(async (tx) => {
         const serviceTx: MergeServiceTx = tx
+        await authorizeMerge(serviceTx, ctx, marker.objectTypeId, marker.recordIds, true)
         const result = await executeUnmerge(serviceTx, ctx, schema, {
           mergeChangeId: input.mergeChangeId,
           reason: input.reason,
@@ -292,12 +298,11 @@ export async function unmergeRecords(
           ipAddress: null,
           userAgent: null,
         })
-        return {
-          restored: result.restored,
-          conflicts: await Promise.all(result.conflicts.map((conflict) => (
-            presentConflict(deps, ctx, conflict)
-          ))),
+        const conflicts: UnmergeRecordsResult['conflicts'][number][] = []
+        for (const conflict of result.conflicts) {
+          conflicts.push(await presentConflict(serviceTx, ctx, conflict))
         }
+        return { restored: result.restored, conflicts }
       })
     } catch (error) {
       if (error instanceof ServiceError && (

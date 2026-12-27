@@ -34,7 +34,7 @@ export async function getManyRecords(
 ): Promise<RecordsGetManyResult> {
   return recordBoundary(deps.db, deps.ids, ctx, async () => {
     if (ids.length === 0) return { records: [], missing: [] }
-    const uniqueIds = [...new Set(ids)]
+    const uniqueIds = [...new Set(ids.map((id) => id.toLowerCase()))]
     const teamScopes = [{ scope: 'team' as const, id: ctx.tenant.teamId }]
     const [rows, schema, evaluator] = await Promise.all([
       deps.db.record.findMany({
@@ -113,13 +113,13 @@ export async function getManyRecords(
     })
     const matrix = buildRedactionMatrix(evaluator, ctx, schema, permitted)
     const recordsById = new Map(permitted.map((record) => [
-      record.id,
+      record.id.toLowerCase(),
       redactForActor(ctx, schema, record, matrix),
     ]))
     const records: RecordOut[] = []
     const missing: string[] = []
     for (const id of ids) {
-      const record = recordsById.get(id)
+      const record = recordsById.get(id.toLowerCase())
       if (record === undefined) missing.push(id)
       else records.push(record)
     }

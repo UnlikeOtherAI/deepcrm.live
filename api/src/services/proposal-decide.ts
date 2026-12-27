@@ -16,15 +16,15 @@ import { resolveIntakeTarget, type IntakeTarget } from './intake-target.js'
 import {
   createPerson, pairWithRecord, sourceReason, type IntakeLog, type IntakeTrail, type IntakeTx,
 } from './intake-write.js'
-import type { PolicyRequest } from './policy.js'
+import { loadPolicyEvaluator, type PolicyRequest } from './policy.js'
 import { PendingSubmission } from './proposal-store.js'
 import { recordBoundary } from './record-boundary.js'
-import { createInlineLinkAuthorizer, preflightInlineLinks } from './record-inline-links.js'
+import { createInlineLinkAuthorizer, isInlineLinkPolicyError, preflightInlineLinks } from './record-inline-links.js'
 import { enqueueRecordMutationEffects } from './record-mutation-effects.js'
 import { requireVisibleRecord } from './record-visibility.js'
 import {
-  attributePolicies, authorizeRecordWrite, objectIdScopes, objectScopes, recordAuditMetadata, recordPolicy,
-  recordScopes,
+  assertDeferredRecordWrite, attributePolicies, authorizeRecordWrite, DeferredRecordPolicyError,
+  objectIdScopes, objectScopes, recordAuditMetadata, recordPolicy, recordScopes, writeRecordDeniedAudit,
 } from './record-write-authorization.js'
 import { updateRecordWithIntegration } from './records.js'
 
@@ -108,11 +108,24 @@ async function approveAmendment(
 async function reject(
   deps: AppDeps, ctx: ActorContext, row: ProposalRow, input: CrmProposalDecideInput,
 ): Promise<CrmProposalDecideOutput> {
+  const descriptor = { tool: TOOL, reason: input.reason, resourceId: row.recordId }
   const request = row.recordId === null
     ? recordPolicy('create', objectIdScopes(ctx, row.objectTypeId))
     : recordPolicy('edit', recordScopes(ctx, await requireVisibleRecord(deps.db, ctx, row.recordId)))
-  await authorizeRecordWrite(deps, ctx, { tool: TOOL, reason: input.reason, resourceId: row.recordId }, [request])
-  await deps.db.$transaction((tx) => settle(deps, tx, ctx, row, 'rejected', null, input.reason))
+  await authorizeRecordWrite(deps, ctx, descriptor, [request])
+  try {
+    await deps.db.$transaction(async (tx) => {
+      const txEvaluator = await loadPolicyEvaluator(tx, ctx, [request], true)
+      assertDeferredRecordWrite(txEvaluator, [request], descriptor)
+      await settle(deps, tx, ctx, row, 'rejected', null, input.reason)
+    })
+  } catch (error) {
+    if (error instanceof DeferredRecordPolicyError) {
+      await writeRecordDeniedAudit(deps, ctx, error.descriptor ?? descriptor)
+      throw error.causeError
+    }
+    throw error
+  }
   return { id: row.id, status: 'rejected', record_id: null }
 }
 
@@ -158,6 +171,37 @@ async function authorizeMatch(
   ])
 }
 
+async function authorizeMatchTx(
+  tx: IntakeTx, ctx: ActorContext, target: IntakeTarget, submission: Submission, log: IntakeLog,
+  pairWith: string | undefined, reason: string | undefined,
+): Promise<void> {
+  const data = valuesData(target, submission)
+  const descriptor = { tool: TOOL, reason, resourceId: pairWith ?? null }
+  if (pairWith === undefined) {
+    const scopes = objectIdScopes(ctx, target.objectType.id)
+    const requests = [
+      recordPolicy('create', scopes), ...attributePolicies(target.schema, target.objectType.id, data, scopes),
+      ...logRequests(ctx, target.schema, log),
+    ]
+    const txEvaluator = await loadPolicyEvaluator(tx, ctx, requests, true)
+    assertDeferredRecordWrite(txEvaluator, requests, descriptor)
+    return
+  }
+  const record = await requireVisibleRecord(tx, ctx, pairWith)
+  if (record.objectTypeId !== target.objectType.id) {
+    throw new ServiceError(ErrorCode.VALIDATION_FAILED, 'Proposal decision is invalid', {
+      issues: [{ path: '/record_id', message: `must be a ${target.objectType.slug} record` }],
+    })
+  }
+  const scopes = recordScopes(ctx, record)
+  const requests = [
+    recordPolicy('edit', scopes), ...attributePolicies(target.schema, target.objectType.id, data, scopes),
+    ...logRequests(ctx, target.schema, log),
+  ]
+  const txEvaluator = await loadPolicyEvaluator(tx, ctx, requests, true)
+  assertDeferredRecordWrite(txEvaluator, requests, descriptor)
+}
+
 async function approveMatch(
   deps: AppDeps, ctx: ActorContext, row: ProposalRow, input: CrmProposalDecideInput,
 ): Promise<CrmProposalDecideOutput> {
@@ -172,44 +216,60 @@ async function approveMatch(
   const log: IntakeLog = { activity: stored.activity, note: stored.note }
   await authorizeMatch(deps, ctx, target, submission, log, input.record_id)
   const source = sourceOf(row)
-  return recordBoundary(deps.db, deps.ids, ctx, () => deps.db.$transaction(async (tx: IntakeTx) => {
-    await lockLinkTopology(tx, ctx.tenant.teamId)
-    await lockKeys(tx, ctx.tenant.teamId, [
-      ...(submission.email === null ? [] : [`${target.email.id}:${submission.email.hash}`]),
-      ...(submission.phone === null || target.phone === null ? [] : [`${target.phone.id}:phone:${submission.phone.hash}`]),
-    ])
-    const trail: IntakeTrail = { sequences: [], touched: [] }
-    const writer = {
-      deps, tx, ctx, target, source, origin: row.requesterId, reason: input.reason ?? sourceReason(source),
-      inlineLinkAuthorizer: await createInlineLinkAuthorizer(tx, ctx, target.schema),
-      proposal: {
-        source, requester: { type: row.requesterType, id: row.requesterId }, requestId: ctx.requestId,
-        objectTypeId: target.objectType.id,
-      },
-    }
-    const resolved = input.record_id === undefined
-      ? { recordId: (await createPerson(writer, submission, log, null, trail)).recordId, superseded: 0 }
-      : {
-        recordId: input.record_id,
-        superseded: (await pairWithRecord(writer, input.record_id, submission, log, null, trail)).superseded,
+  const descriptor = { tool: TOOL, reason: input.reason, resourceId: input.record_id ?? null }
+  return recordBoundary(deps.db, deps.ids, ctx, async () => {
+    try {
+      return await deps.db.$transaction(async (tx: IntakeTx) => {
+        await lockLinkTopology(tx, ctx.tenant.teamId)
+        await lockKeys(tx, ctx.tenant.teamId, [
+          ...(submission.email === null ? [] : [`${target.email.id}:${submission.email.hash}`]),
+          ...(submission.phone === null || target.phone === null ? [] : [`${target.phone.id}:phone:${submission.phone.hash}`]),
+        ])
+        await authorizeMatchTx(tx, ctx, target, submission, log, input.record_id, input.reason)
+        const trail: IntakeTrail = { sequences: [], touched: [] }
+        const writer = {
+          deps, tx, ctx, target, source, origin: row.requesterId, reason: input.reason ?? sourceReason(source),
+          inlineLinkAuthorizer: await createInlineLinkAuthorizer(tx, ctx, target.schema),
+          proposal: {
+            source, requester: { type: row.requesterType, id: row.requesterId }, requestId: ctx.requestId,
+            objectTypeId: target.objectType.id,
+          },
+        }
+        const resolved = input.record_id === undefined
+          ? { recordId: (await createPerson(writer, submission, log, null, trail)).recordId, superseded: 0 }
+          : {
+            recordId: input.record_id,
+            superseded: (await pairWithRecord(writer, input.record_id, submission, log, null, trail)).superseded,
+          }
+        const { recordId } = resolved
+        if (trail.sequences.length > 0) {
+          await enqueueRecordMutationEffects(tx, ctx, trail.sequences, [...new Set(trail.touched)].sort())
+        }
+        await deps.writeAudit(tx, {
+          organizationId: ctx.tenant.organizationId, teamId: ctx.tenant.teamId,
+          actorType: ctx.actor.type, actorId: ctx.actor.id, onBehalfOf: requireOnBehalfOf(ctx).uoaUserId,
+          action: TOOL, resourceType: 'record', resourceId: recordId, outcome: 'success', reason: input.reason ?? null,
+          metadata: {
+            ...recordAuditMetadata(ctx), proposal: row.id, created: input.record_id === undefined,
+            superseded: resolved.superseded,
+          },
+          requestId: ctx.requestId, ipAddress: null, userAgent: null,
+        })
+        await settle(deps, tx, ctx, row, 'approved', recordId, input.reason)
+        return { id: row.id, status: 'approved' as const, record_id: recordId }
+      }, TRANSACTION)
+    } catch (error) {
+      if (error instanceof DeferredRecordPolicyError) {
+        await writeRecordDeniedAudit(deps, ctx, error.descriptor ?? descriptor)
+        throw error.causeError
       }
-    const { recordId } = resolved
-    if (trail.sequences.length > 0) {
-      await enqueueRecordMutationEffects(tx, ctx, trail.sequences, [...new Set(trail.touched)].sort())
+      if (isInlineLinkPolicyError(error)) {
+        await writeRecordDeniedAudit(deps, ctx, descriptor)
+        throw error
+      }
+      throw error
     }
-    await deps.writeAudit(tx, {
-      organizationId: ctx.tenant.organizationId, teamId: ctx.tenant.teamId,
-      actorType: ctx.actor.type, actorId: ctx.actor.id, onBehalfOf: requireOnBehalfOf(ctx).uoaUserId,
-      action: TOOL, resourceType: 'record', resourceId: recordId, outcome: 'success', reason: input.reason ?? null,
-      metadata: {
-        ...recordAuditMetadata(ctx), proposal: row.id, created: input.record_id === undefined,
-        superseded: resolved.superseded,
-      },
-      requestId: ctx.requestId, ipAddress: null, userAgent: null,
-    })
-    await settle(deps, tx, ctx, row, 'approved', recordId, input.reason)
-    return { id: row.id, status: 'approved' as const, record_id: recordId }
-  }, TRANSACTION))
+  })
 }
 
 /**

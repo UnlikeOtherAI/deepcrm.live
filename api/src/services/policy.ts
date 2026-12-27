@@ -318,10 +318,11 @@ export async function loadPolicyEvaluator(
 }
 
 export async function checkPolicy(
-  db: Db,
+  db: PolicyReadDb,
   ctx: ActorContext,
   request: PolicyRequest,
+  bypassCache = false,
 ): Promise<PolicyDecision> {
-  const evaluator = await loadPolicyEvaluator(db, ctx, [request])
+  const evaluator = await loadPolicyEvaluator(db, ctx, [request], bypassCache)
   return evaluator.evaluate(request)
 }

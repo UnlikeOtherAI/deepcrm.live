@@ -114,22 +114,49 @@ async function createRecordOperation(
     }
     return runWrite(
       deps, ctx, descriptor, authorization, true, schema,
-      async (tx, setEvaluator) => {
-        const txEvaluator = await loadTxWriteEvaluator(tx, ctx, ['create'])
-        setEvaluator(txEvaluator)
-        assertDeferredRecordWrite(txEvaluator, authorization)
-        const txPolicyHints = duplicatePolicyHints(ctx, txEvaluator, objectTypeId)
-        const inlineLinkAuthorizer = await inlineAuthorizer(tx, ctx, schema)
+      async (tx, activeSchema, setEvaluator, attempt) => {
+        let txEvaluator: PolicyEvaluator | undefined
+        const activeObjectTypeId = activeSchema.objectTypesBySlug.get(input.objectType)?.id
+        const activeScopes = objectScopes(ctx, activeSchema, input.objectType)
+        const activeDescriptor = { ...descriptor, scopes: activeScopes }
+        const authorizeLocked = async (): Promise<void> => {
+          txEvaluator = await loadTxWriteEvaluator(tx, ctx, ['create'])
+          setEvaluator(txEvaluator)
+          assertDeferredRecordWrite(txEvaluator, [
+            recordPolicy(descriptor.action, activeScopes),
+            ...attributePolicies(activeSchema, activeObjectTypeId, input.data, activeScopes),
+          ], activeDescriptor)
+          if (attempt > 0) await validateActorReferences(tx, ctx, activeSchema, input)
+        }
+        const inlineLinkAuthorizer = await inlineAuthorizer(tx, ctx, activeSchema)
         const result = await engineCreateRecord(
-          tx, ctx, schema,
-          { ...engineInput, reason, inlineLinkAuthorizer, policyHints: txPolicyHints,
-            writeGuard: getRequestWriteGuard(ctx) },
+          tx, ctx, activeSchema,
+          {
+            ...engineInput, reason, inlineLinkAuthorizer, authorizeLocked,
+            resolvePolicyHints: () => txEvaluator === undefined
+              ? undefined
+              : duplicatePolicyHints(ctx, txEvaluator, activeObjectTypeId),
+            writeGuard: attempt === 0 ? getRequestWriteGuard(ctx) : undefined,
+          },
           deps.linkWriter,
         )
         await integration.afterWrite(tx)
         return result
       },
-      undefined,
+      async (tx, activeSchema) => {
+        const activeObjectTypeId = activeSchema.objectTypesBySlug.get(input.objectType)?.id
+        const activeScopes = objectScopes(ctx, activeSchema, input.objectType)
+        const txEvaluator = await loadTxWriteEvaluator(tx, ctx, ['create'])
+        assertDeferredRecordWrite(txEvaluator, [
+          recordPolicy(descriptor.action, activeScopes),
+          ...attributePolicies(activeSchema, activeObjectTypeId, input.data, activeScopes),
+        ], descriptor)
+        try {
+          await preflightInlineLinks(tx, ctx, activeSchema, input.links, undefined, true)
+        } catch (error) {
+          asInlineLinkPolicyError(error)
+        }
+      },
       undefined,
       evaluator,
     )
@@ -198,35 +225,54 @@ async function updateRecordOperation(
         throw error
       }
     }
-    return runWrite(deps, ctx, descriptor, authorization, false, schema, async (tx, setEvaluator) => {
-      const inlineLinkAuthorizer = await inlineAuthorizer(tx, ctx, schema)
-      const authorizeLoadedRecord = async (loaded: { id: string; objectTypeId: string }) => {
+    return runWrite(
+      deps, ctx, descriptor, authorization, false, schema,
+      async (tx, activeSchema, setEvaluator, attempt) => {
+        const inlineLinkAuthorizer = await inlineAuthorizer(tx, ctx, activeSchema)
+        const authorizeLoadedRecord = async (loaded: { id: string; objectTypeId: string }) => {
+          const loadedScopes = recordScopes(ctx, loaded)
+          const txEvaluator = await loadTxWriteEvaluator(tx, ctx, ['edit'])
+          setEvaluator(txEvaluator)
+          assertDeferredRecordWrite(txEvaluator, [
+            recordPolicy(descriptor.action, loadedScopes),
+            ...attributePolicies(activeSchema, loaded.objectTypeId, input.data, loadedScopes),
+          ], descriptor)
+          if (preloadedRecord === null || attempt > 0) {
+            const objectType = activeSchema.objectTypesById.get(loaded.objectTypeId)
+            if (objectType === undefined) throw new ServiceError(ErrorCode.INTERNAL, 'Record schema is missing')
+            await validateActorReferences(tx, ctx, activeSchema, {
+              objectType: objectType.slug, data: input.data, owner: input.owner, visibleTo: input.visibleTo,
+            })
+          }
+        }
+        const result = await engineUpdateRecord(tx, ctx, activeSchema, {
+          ...engineInput,
+          reason,
+          inlineLinkAuthorizer,
+          writeGuard: attempt === 0 ? getRequestWriteGuard(ctx) : undefined,
+          requireVisible: true,
+          authorizeLoadedRecord,
+        }, deps.linkWriter)
+        await integration.afterWrite(tx)
+        return result
+      },
+      async (tx, activeSchema, result) => {
+        const loaded = await requireVisibleRecord(tx, ctx, result.record.id)
         const loadedScopes = recordScopes(ctx, loaded)
         const txEvaluator = await loadTxWriteEvaluator(tx, ctx, ['edit'])
-        setEvaluator(txEvaluator)
         assertDeferredRecordWrite(txEvaluator, [
           recordPolicy(descriptor.action, loadedScopes),
-          ...attributePolicies(schema, loaded.objectTypeId, input.data, loadedScopes),
-        ])
-        if (preloadedRecord === null) {
-          const objectType = schema.objectTypesById.get(loaded.objectTypeId)
-          if (objectType === undefined) throw new ServiceError(ErrorCode.INTERNAL, 'Record schema is missing')
-          await validateActorReferences(tx, ctx, schema, {
-            objectType: objectType.slug, data: input.data, owner: input.owner, visibleTo: input.visibleTo,
-          })
+          ...attributePolicies(activeSchema, loaded.objectTypeId, input.data, loadedScopes),
+        ], descriptor)
+        try {
+          await preflightInlineLinks(tx, ctx, activeSchema, input.links, loaded.id, true)
+        } catch (error) {
+          asInlineLinkPolicyError(error)
         }
-      }
-      const result = await engineUpdateRecord(tx, ctx, schema, {
-        ...engineInput,
-        reason,
-        inlineLinkAuthorizer,
-        writeGuard: getRequestWriteGuard(ctx),
-        requireVisible: true,
-        authorizeLoadedRecord,
-      }, deps.linkWriter)
-      await integration.afterWrite(tx)
-      return result
-    }, undefined, undefined, evaluator)
+      },
+      undefined,
+      evaluator,
+    )
   })
 }
 export function updateRecord(
@@ -283,8 +329,9 @@ async function assertRecordOperation(
       null,
       true,
       schema,
-      async (tx, setEvaluator) => {
+      async (tx, activeSchema, setEvaluator, attempt) => {
         let txEvaluator: PolicyEvaluator | undefined
+        const activeObjectTypeId = activeSchema.objectTypesBySlug.get(input.objectType)?.id
         const onResolved = async (resolution: AssertResolvedAction): Promise<void> => {
           const record = resolution.recordId === null
             ? null
@@ -300,22 +347,29 @@ async function assertRecordOperation(
           setEvaluator(txEvaluator)
           assertDeferredRecordWrite(txEvaluator, [
             recordPolicy(resolution.action, resolvedScopes),
-            ...attributePolicies(schema, resolution.objectTypeId, input.data, resolvedScopes),
+            ...attributePolicies(activeSchema, resolution.objectTypeId, input.data, resolvedScopes),
           ], resolved)
+          if (attempt > 0) await validateActorReferences(tx, ctx, activeSchema, input)
         }
-        const inlineLinkAuthorizer = await inlineAuthorizer(tx, ctx, schema)
+        const inlineLinkAuthorizer = await inlineAuthorizer(tx, ctx, activeSchema)
         const result = await engineAssertRecord(
-          tx, ctx, schema,
-          { ...engineInput, reason, inlineLinkAuthorizer, writeGuard: getRequestWriteGuard(ctx) },
+          tx, ctx, activeSchema,
+          {
+            ...engineInput, reason, inlineLinkAuthorizer,
+            resolvePolicyHints: () => txEvaluator === undefined
+              ? undefined
+              : duplicatePolicyHints(ctx, txEvaluator, activeObjectTypeId),
+            writeGuard: attempt === 0 ? getRequestWriteGuard(ctx) : undefined,
+          },
           deps.linkWriter, onResolved,
         )
         await integration.afterWrite(tx)
         return result
       },
-      async (tx, result) => {
+      async (tx, activeSchema, result) => {
         try {
           await reauthorizeAssertReplay(
-            tx, ctx, schema, result.record.id, result.created, input.links,
+            tx, ctx, activeSchema, result.record.id, result.created, input.links, input.data,
           )
         } catch (error) {
           asInlineLinkPolicyError(error)
@@ -369,7 +423,7 @@ async function changeDeletedState(
     }
     return runWrite(
       deps, ctx, descriptor, [recordPolicy(action, scopes)], false, schema,
-      (tx, setEvaluator) => {
+      (tx, activeSchema, setEvaluator) => {
         const authorizeLocked = async (loaded: { id: string; objectTypeId: string }) => {
           const txEvaluator = await loadTxWriteEvaluator(tx, ctx, [action])
           setEvaluator(txEvaluator)
@@ -377,10 +431,12 @@ async function changeDeletedState(
         }
         return restore
           ? engineRestoreRecord(
-            tx, ctx, schema, input.recordId, input.expectedVersion, deps.linkWriter, input.reason, authorizeLocked,
+            tx, ctx, activeSchema, input.recordId, input.expectedVersion,
+            deps.linkWriter, input.reason, authorizeLocked,
           )
           : engineDeleteRecord(
-            tx, ctx, schema, input.recordId, input.expectedVersion, deps.linkWriter, input.reason, authorizeLocked,
+            tx, ctx, activeSchema, input.recordId, input.expectedVersion,
+            deps.linkWriter, input.reason, authorizeLocked,
           )
       },
       undefined,

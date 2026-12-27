@@ -5,6 +5,7 @@ import {
   createRecord as engineCreateRecord,
   findUniqueRecord,
   lockKeys,
+  lockLinkTopology,
   updateRecord as engineUpdateRecord,
   type RecordTx,
   type RecordWriteResult,
@@ -25,7 +26,7 @@ import {
 } from '@deepcrm/schemas'
 
 import type { AppDeps } from '../deps.js'
-import { checkPolicy, type PolicyRequest } from './policy.js'
+import { checkPolicy, loadPolicyEvaluator, type PolicyRequest } from './policy.js'
 import {
   consentAt, consentWrites, settleConsentSuppression, storedConsent, type ConsentAct,
 } from './consent-act.js'
@@ -36,8 +37,9 @@ import { validateActorReferences } from './principals.js'
 import { enqueueRecordMutationEffects } from './record-mutation-effects.js'
 import { findVisibleRecord, redactInvisibleDuplicate, type VisibleRecord } from './record-visibility.js'
 import {
+  assertDeferredRecordWrite,
   attributePolicies,
-  authorizeRecordWrite,
+  DeferredRecordPolicyError,
   objectIdScopes,
   recordAuditMetadata,
   recordPolicy,
@@ -46,7 +48,8 @@ import {
 } from './record-write-authorization.js'
 
 const TOOL = 'crm_consent_set'
-type ConsentTx = RecordTx & QueueEnqueueTx & Pick<Db, 'webhook' | 'list' | 'suppressionEntry' | 'record'>
+type ConsentTx = RecordTx & QueueEnqueueTx
+  & Pick<Db, 'webhook' | 'list' | 'suppressionEntry' | 'record' | 'policyRule' | 'principalLastSeen'>
 type SetPlan = {
   input: CrmConsentSetInput
   caller: ConsentCaller
@@ -126,29 +129,33 @@ async function storeReplay(
 // reads exactly like no match (no existence oracle), and a `create` against
 // it meets the unique key as a redacted DUPLICATE_FOUND.
 async function authorizeEdit(
-  deps: AppDeps, ctx: ActorContext, plan: SetPlan, recordId: string,
+  tx: ConsentTx, ctx: ActorContext, plan: SetPlan, recordId: string,
 ): Promise<'visible' | 'invisible'> {
   if (plan.caller === 'subject') return 'visible'
-  const visible = await findVisibleRecord(deps.db, ctx, recordId)
+  const visible = await findVisibleRecord(tx, ctx, recordId)
   if (visible === null) return 'invisible'
   const scopes = recordScopes(ctx, visible)
-  await authorizeRecordWrite(deps, ctx, { tool: TOOL, reason: plan.input.reason, resourceId: recordId }, [
+  const requests = [
     recordPolicy('edit', scopes),
     ...attributePolicies(plan.target.schema, plan.target.objectType.id, consentPatch(plan.target, plan), scopes),
-  ])
+  ]
+  const evaluator = await loadPolicyEvaluator(tx, ctx, requests, true)
+  assertDeferredRecordWrite(evaluator, requests, { tool: TOOL, reason: plan.input.reason, resourceId: recordId })
   return 'visible'
 }
 
 async function authorizeCreate(
-  deps: AppDeps, ctx: ActorContext, plan: SetPlan, data: Record<string, unknown>,
+  tx: ConsentTx, ctx: ActorContext, plan: SetPlan, data: Record<string, unknown>,
 ): Promise<void> {
   if (plan.caller === 'subject') return
   const scopes = objectIdScopes(ctx, plan.target.objectType.id)
-  await authorizeRecordWrite(deps, ctx, { tool: TOOL, reason: plan.input.reason, resourceId: null }, [
+  const requests = [
     recordPolicy('create', scopes),
     ...attributePolicies(plan.target.schema, plan.target.objectType.id, data, scopes),
-  ])
-  await validateActorReferences(deps.db, ctx, plan.target.schema, { objectType: plan.target.objectType.slug, data })
+  ]
+  const evaluator = await loadPolicyEvaluator(tx, ctx, requests, true)
+  assertDeferredRecordWrite(evaluator, requests, { tool: TOOL, reason: plan.input.reason, resourceId: null })
+  await validateActorReferences(tx, ctx, plan.target.schema, { objectType: plan.target.objectType.slug, data })
 }
 
 type ConsentOutcome = {
@@ -213,7 +220,7 @@ async function finishWrite(
 async function writeMatched(
   deps: AppDeps, tx: ConsentTx, ctx: ActorContext, plan: SetPlan, recordId: string,
 ): Promise<CrmConsentSetOutput> {
-  if (await authorizeEdit(deps, ctx, plan, recordId) === 'invisible') return writeUnmatched(deps, tx, ctx, plan)
+  if (await authorizeEdit(tx, ctx, plan, recordId) === 'invisible') return writeUnmatched(deps, tx, ctx, plan)
   const row = await tx.record.findFirst({ where: { ...tenantWhere(ctx.tenant), id: recordId }, select: { data: true } })
   if (row === null) throw new ServiceError(ErrorCode.NOT_FOUND, 'Record not found')
   const stored = storedConsent(plan.target, row.data)
@@ -247,7 +254,7 @@ async function writeUnmatched(
     }
   }
   const data = createConsentData(plan, create.data ?? {})
-  await authorizeCreate(deps, ctx, plan, data)
+  await authorizeCreate(tx, ctx, plan, data)
   // A subject's own act declares where the person came from, so a team that
   // requires an origin still takes it; a colleague's create declares none.
   const origin = plan.caller === 'subject' ? { origin: ctx.actor.id } : {}
@@ -265,6 +272,10 @@ async function consentBoundary<T>(
   try {
     return await operation()
   } catch (error) {
+    if (error instanceof DeferredRecordPolicyError) {
+      await writeRecordDeniedAudit(deps, ctx, error.descriptor ?? { tool: TOOL, reason: undefined, resourceId: null })
+      throw error.causeError
+    }
     if (error instanceof ServiceError && error.code === ErrorCode.DUPLICATE_FOUND) {
       if (!isSubjectActor(ctx)) return redactInvisibleDuplicate(deps.db, ctx, error)
       throw new ServiceError(error.code, error.message, { attribute: error.details['attribute'] })
@@ -301,7 +312,17 @@ export async function setConsent(
   const plan: SetPlan = { input, caller, target, email, at, act }
   return consentBoundary(deps, ctx, () => deps.db.$transaction(async (tx) => {
     const reservation = await reserve(tx, ctx, input)
-    if (reservation.kind === 'replay') return reservation.result
+    if (reservation.kind === 'replay') {
+      if (plan.caller !== 'subject' && reservation.result.record_id !== null) {
+        if (reservation.result.created) {
+          await authorizeCreate(tx, ctx, plan, createConsentData(plan, plan.input.create?.data ?? {}))
+        } else if (await authorizeEdit(tx, ctx, plan, reservation.result.record_id) === 'invisible') {
+          throw new ServiceError(ErrorCode.NOT_FOUND, 'Record not found')
+        }
+      }
+      return reservation.result
+    }
+    await lockLinkTopology(tx, ctx.tenant.teamId)
     await lockKeys(tx, ctx.tenant.teamId, [`${target.email.id}:${plan.email.hash}`])
     const recordId = await findUniqueRecord(tx, ctx.tenant, target.email.id, plan.email.hash)
     const result = recordId === null

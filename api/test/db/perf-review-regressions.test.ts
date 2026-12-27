@@ -1,14 +1,26 @@
 import { createDb, dropTenant, seedTenant, writeAudit } from '@deepcrm/db'
-import { createProjectionLinkWriter, defineObjectType, FakeEmbedder } from '@deepcrm/schema-engine'
-import { parseSecretBox, type ActorContext } from '@deepcrm/schemas'
+import {
+  applyTemplate,
+  createProjectionLinkWriter,
+  defineAttribute,
+  defineObjectType,
+  defineRelationType,
+  FakeEmbedder,
+  updateAttribute,
+} from '@deepcrm/schema-engine'
+import { ErrorCode, parseSecretBox, type ActorContext } from '@deepcrm/schemas'
 import { afterAll, describe, expect, it } from 'vitest'
 
 import type { AppDeps } from '../../src/deps.js'
+import { setConsent } from '../../src/services/consent.js'
 import { buildActorContextFromResolution } from '../../src/services/context.js'
 import { createHistoryCursorCodec } from '../../src/services/history-cursor.js'
 import { changesSince } from '../../src/services/io.js'
+import { linkRecords, unlinkRecords } from '../../src/services/links.js'
+import { addListEntries, createList, saveView } from '../../src/services/lists.js'
 import { seedDefaultPolicies } from '../../src/services/policy.js'
 import { createQueryCursorCodec } from '../../src/services/query-cursor.js'
+import { getManyRecords } from '../../src/services/record-collection.js'
 import { createRecord } from '../../src/services/records.js'
 import { testFileAccess } from '../file-access-fixture.js'
 
@@ -54,9 +66,13 @@ async function createTenantFixture() {
   return tenant
 }
 
-function makeCtx(tenant: { organizationId: string; teamId: string }, schemaVersion: number): ActorContext {
+function makeCtx(
+  tenant: { organizationId: string; teamId: string },
+  schemaVersion: number,
+  policyRevision = '0',
+): ActorContext {
   return buildActorContextFromResolution(
-    { ...tenant, schemaVersion, policyVersion: 1, policyRevision: '0' },
+    { ...tenant, schemaVersion, policyVersion: 1, policyRevision },
     {
       kind: 'delegated', app: 'test', actChain: [], agentId: null,
       uoaUserId: 'uoa_admin', uoaOrgId: 'org_test', uoaTeamId: 'team_test',
@@ -66,6 +82,32 @@ function makeCtx(tenant: { organizationId: string; teamId: string }, schemaVersi
     crypto.randomUUID(),
     now,
   )
+}
+
+function withConnectionLimitOne(url: string): string {
+  const withoutLimit = url.replace(/([?&])connection_limit=[^&#]*&?/gu, '$1').replace(/[?&]$/u, '')
+  const sep = withoutLimit.includes('?') ? '&' : '?'
+  return `${withoutLimit}${sep}connection_limit=1`
+}
+
+function textAttribute(
+  objectType: string,
+  slug: string,
+  sensitivity: 'public' | 'internal' | 'confidential' | 'restricted' = 'internal',
+) {
+  return {
+    objectType,
+    slug,
+    name: slug,
+    description: slug,
+    type: 'text' as const,
+    config: { maxLength: 200 },
+    is_multi: false,
+    is_required: false,
+    is_unique: false,
+    is_indexed: false,
+    sensitivity,
+  }
 }
 
 afterAll(async () => {
@@ -142,5 +184,202 @@ describe('performance review regressions', () => {
     }
     expect(rows.length).toBe(beforeCount + 10)
     expect([...prevCounts.values()].every((count) => count === 1)).toBe(true)
+  })
+
+  it('writes a single occurred_at across all change rows in one atomic mutation', async () => {
+    const tenant = await createTenantFixture()
+    const actor = { type: 'system' as const, id: 'perf_reg', onBehalfOf: null, requestId: crypto.randomUUID() }
+    await db.$transaction(async (tx) => {
+      await defineAttribute(tx, tenant, actor, textAttribute('note', 'title'))
+      await defineAttribute(tx, tenant, actor, textAttribute('note', 'body'))
+    })
+    const team = await db.team.findUniqueOrThrow({ where: { id: tenant.teamId }, select: { schemaVersion: true } })
+    const created = await createRecord(deps, makeCtx(tenant, team.schemaVersion), {
+      objectType: 'note', data: { title: 'Hello', body: 'World' },
+    })
+    const changes = await db.recordChange.findMany({
+      where: { ...tenant, recordId: created.record.id },
+      select: { occurredAt: true },
+    })
+    expect(changes.length).toBe(3)
+    const uniqueTimestamps = new Set(changes.map((row) => row.occurredAt.toISOString()))
+    expect(uniqueTimestamps.size).toBe(1)
+  })
+
+  it('applies inline links sequentially on many_to_one relations and unlinks exact linkId only', async () => {
+    const tenant = await createTenantFixture()
+    const actor = { type: 'system' as const, id: 'perf_reg', onBehalfOf: null, requestId: crypto.randomUUID() }
+    await db.$transaction((tx) => defineRelationType(tx, tenant, actor, {
+      slug: 'primary_parent',
+      forwardName: 'Primary Parent',
+      inverseName: 'Primary Children',
+      fromObjectType: 'note',
+      toObjectType: 'note',
+      cardinality: 'many_to_one',
+    }))
+    const team = await db.team.findUniqueOrThrow({ where: { id: tenant.teamId }, select: { schemaVersion: true } })
+    const ctx = makeCtx(tenant, team.schemaVersion)
+    const targetA = await createRecord(deps, ctx, { objectType: 'note', data: {} })
+    const targetB = await createRecord(deps, ctx, { objectType: 'note', data: {} })
+    const child = await createRecord(deps, ctx, {
+      objectType: 'note',
+      data: {},
+      links: [
+        { relationType: 'primary_parent', toRecordId: targetA.record.id },
+        { relationType: 'primary_parent', toRecordId: targetB.record.id },
+      ],
+    })
+    const activeLinks = await db.recordLink.findMany({
+      where: { ...tenant, fromRecordId: child.record.id, activeUntil: null },
+      select: { id: true, toRecordId: true },
+    })
+    expect(activeLinks).toHaveLength(1)
+    expect(activeLinks[0]?.toRecordId).toBe(targetB.record.id)
+
+    const endedLinks = await db.recordLink.findMany({
+      where: { ...tenant, fromRecordId: child.record.id, activeUntil: { not: null } },
+      select: { id: true },
+    })
+    expect(endedLinks).toHaveLength(1)
+
+    const firstLink = activeLinks[0]
+    if (firstLink === undefined) throw new Error('Expected active link')
+    await unlinkRecords(deps, ctx, { linkId: firstLink.id, idempotencyKey: 'unlink-replay-1' })
+    const replayed = await unlinkRecords(deps, ctx, { linkId: firstLink.id, idempotencyKey: 'unlink-replay-1' })
+    expect(replayed.ended_links).toEqual([firstLink.id])
+
+    const replacement = await linkRecords(deps, ctx, {
+      relationType: 'primary_parent',
+      fromRecordId: child.record.id,
+      toRecordId: targetB.record.id,
+    })
+    await expect(unlinkRecords(deps, ctx, { linkId: firstLink.id })).rejects.toMatchObject({
+      code: ErrorCode.NOT_FOUND,
+    })
+    const stillActive = await db.recordLink.findFirst({
+      where: { ...tenant, id: replacement.link.id, activeUntil: null },
+      select: { id: true },
+    })
+    expect(stillActive?.id).toBe(replacement.link.id)
+  })
+
+  it('validates object_types on initial changesSince and canonicalizes uppercase UUIDs', async () => {
+    const tenant = await createTenantFixture()
+    const team = await db.team.findUniqueOrThrow({ where: { id: tenant.teamId }, select: { schemaVersion: true } })
+    const ctx = makeCtx(tenant, team.schemaVersion)
+    await expect(changesSince(deps, ctx, { objectTypes: ['does_not_exist'] })).rejects.toMatchObject({
+      code: ErrorCode.UNKNOWN_OBJECT_TYPE,
+    })
+    const created = await createRecord(deps, ctx, { objectType: 'note', data: {} })
+    const upperId = created.record.id.toUpperCase()
+    const fetched = await getManyRecords(deps, ctx, [upperId])
+    expect(fetched.missing).toEqual([])
+    expect(fetched.records.map((record) => record.id)).toEqual([created.record.id])
+
+    await createList(deps, ctx, { slug: 'case_list', name: 'Case List', objectType: 'note' })
+    await expect(addListEntries(deps, ctx, {
+      list: 'case_list',
+      entries: [{ recordId: created.record.id }, { recordId: upperId }],
+    })).rejects.toMatchObject({ code: ErrorCode.VALIDATION_FAILED })
+  })
+
+  it('retries createRecord on schema drift and enforces newly restricted attribute policy', async () => {
+    const tenant = await createTenantFixture()
+    const actor = { type: 'system' as const, id: 'perf_reg', onBehalfOf: null, requestId: crypto.randomUUID() }
+    await db.$transaction((tx) => defineAttribute(tx, tenant, actor, textAttribute('note', 'secret_note', 'public')))
+    const [before] = await db.$queryRaw<Array<{ schemaVersion: number; policyRevision: string }>>`
+      SELECT schema_version AS "schemaVersion", policy_revision::text AS "policyRevision"
+      FROM teams WHERE id = ${tenant.teamId}::uuid AND organization_id = ${tenant.organizationId}::uuid
+    `
+    if (!before) throw new Error('Missing fixture team')
+    const staleCtx = makeCtx(tenant, before.schemaVersion, before.policyRevision)
+
+    await db.$transaction(async (tx) => {
+      await updateAttribute(tx, tenant, actor, 'note', 'secret_note', { sensitivity: 'restricted' })
+      await tx.policyRule.create({
+        data: {
+          ...tenant,
+          createdById: actor.id, scope: 'team',
+          scopeId: tenant.teamId,
+          resourceType: 'attribute',
+          action: 'edit',
+          effect: 'deny',
+          priority: 100,
+          requiresApproval: false,
+          conditions: { sensitivity: 'restricted' },
+          bindings: { create: [{ actorType: 'role', actorId: 'admin' }] },
+        },
+      })
+    })
+
+    await expect(createRecord(deps, staleCtx, {
+      objectType: 'note', data: { secret_note: 'classified' },
+    })).rejects.toMatchObject({ code: ErrorCode.POLICY_DENIED })
+    expect(await db.record.count({ where: tenant })).toBe(0)
+  })
+
+  it('enforces live policy revocation on lists/views and runs setConsent without pool self-deadlock', async () => {
+    const seeded = await seedTenant(db)
+    const tenant = { organizationId: seeded.organizationId, teamId: seeded.teamId }
+    orgs.push(tenant.organizationId)
+    const actor = { type: 'system' as const, id: 'perf_reg', onBehalfOf: null, requestId: crypto.randomUUID() }
+    await db.$transaction(async (tx) => {
+      await seedDefaultPolicies(tx, tenant)
+      await applyTemplate(tx, tenant, actor, 'standard_crm')
+    }, { timeout: 60_000 })
+    const [before] = await db.$queryRaw<Array<{ schemaVersion: number; policyRevision: string }>>`
+      SELECT schema_version AS "schemaVersion", policy_revision::text AS "policyRevision"
+      FROM teams WHERE id = ${tenant.teamId}::uuid AND organization_id = ${tenant.organizationId}::uuid
+    `
+    if (!before) throw new Error('Missing fixture team')
+    const staleCtx = makeCtx(tenant, before.schemaVersion, before.policyRevision)
+
+    await db.policyRule.create({
+      data: {
+        ...tenant,
+        createdById: actor.id, scope: 'team',
+        scopeId: tenant.teamId,
+        resourceType: 'list',
+        action: 'create',
+        effect: 'deny',
+        priority: 100,
+        requiresApproval: false,
+        bindings: { create: [{ actorType: 'role', actorId: 'admin' }] },
+      },
+    })
+    await db.policyRule.create({
+      data: {
+        ...tenant,
+        createdById: actor.id, scope: 'team',
+        scopeId: tenant.teamId,
+        resourceType: 'view',
+        action: 'create',
+        effect: 'deny',
+        priority: 100,
+        requiresApproval: false,
+        bindings: { create: [{ actorType: 'role', actorId: 'admin' }] },
+      },
+    })
+
+    await expect(createList(deps, staleCtx, { slug: 'blocked_list', name: 'Blocked' })).rejects.toMatchObject({ code: ErrorCode.POLICY_DENIED })
+    await expect(saveView(deps, staleCtx, {
+      slug: 'blocked_view', name: 'Blocked', objectType: 'person', filter: { text: 'Pool' },
+    })).rejects.toMatchObject({ code: ErrorCode.POLICY_DENIED })
+
+    const singleConnDb = createDb(withConnectionLimitOne(databaseUrl))
+    try {
+      const singleConnDeps: AppDeps = { ...deps, db: singleConnDb }
+      const consentResult = await setConsent(singleConnDeps, staleCtx, {
+        email: 'pool-safe@example.test',
+        state: 'confirmed',
+        source: 'signup_form',
+        reason: 'Double opt-in',
+        create: { data: { name: { full: 'Pool Safe' } } },
+      })
+      expect(consentResult.created).toBe(true)
+      expect(consentResult.state).toBe('confirmed')
+    } finally {
+      await singleConnDb.$disconnect()
+    }
   })
 })

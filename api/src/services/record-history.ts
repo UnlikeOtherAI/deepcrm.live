@@ -85,7 +85,7 @@ function invalid(path: string, message: string): never {
 function recordId(value: string): string {
   const parsed = Uuid.safeParse(value)
   if (!parsed.success) invalid('/id', 'Invalid record id')
-  return parsed.data
+  return parsed.data.toLowerCase()
 }
 
 function historyInput(input: RecordHistoryServiceInput): NormalizedHistoryInput {
@@ -207,8 +207,9 @@ async function currentAttributes(
 async function currentLinkedRecords(
   deps: AppDeps,
   ctx: ActorContext,
-  recordIdValue: string,
+  rawRecordIdValue: string,
 ): Promise<readonly VisibleRecord[]> {
+  const recordIdValue = rawRecordIdValue.toLowerCase()
   const links = await deps.db.recordLink.findMany({
     where: {
       ...tenantWhere(ctx.tenant),
@@ -217,7 +218,7 @@ async function currentLinkedRecords(
     select: { fromRecordId: true, toRecordId: true },
   })
   const relatedIds = links.map((link) => (
-    link.fromRecordId === recordIdValue ? link.toRecordId : link.fromRecordId
+    link.fromRecordId.toLowerCase() === recordIdValue ? link.toRecordId : link.fromRecordId
   ))
   return findVisibleLiveRecords(deps.db, ctx, relatedIds)
 }
@@ -274,12 +275,13 @@ export async function buildHistoryAccess(
   requested?: readonly string[],
   preloadedRecord?: VisibleRecord,
 ): Promise<HistoryAccess> {
+  const canonicalId = id.toLowerCase()
   const [record, schema, linkedRecords, evaluator] = await Promise.all([
     preloadedRecord !== undefined
       ? Promise.resolve(preloadedRecord)
-      : requireVisibleRecord(deps.db, ctx, id),
+      : requireVisibleRecord(deps.db, ctx, canonicalId),
     loadRequestSchema(deps, ctx),
-    currentLinkedRecords(deps, ctx, id),
+    currentLinkedRecords(deps, ctx, canonicalId),
     loadPolicyEvaluator(deps.db, ctx, [
       { resourceType: 'record', action: 'view', scopes: [{ scope: 'team', id: ctx.tenant.teamId }] },
       { resourceType: 'attribute', action: 'view', scopes: [{ scope: 'team', id: ctx.tenant.teamId }] },
