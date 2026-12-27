@@ -58,7 +58,7 @@ async function visibleRecords(
   ctx: ActorContext,
   ids: readonly string[],
 ): Promise<readonly VisibleRecord[]> {
-  const unique = [...new Set(ids)]
+  const unique = [...new Set(ids.map((id) => id.toLowerCase()))]
   const rows = await tx.record.findMany({
     where: {
       ...tenantWhere(ctx.tenant), id: { in: unique }, deletedAt: null,
@@ -72,7 +72,7 @@ async function visibleRecords(
   if (rows.length !== unique.length || rows.some((row) => !canSee(ctx, row))) {
     throw new ServiceError(ErrorCode.NOT_FOUND, 'Record not found')
   }
-  const byId = new Map(rows.map((row) => [row.id, {
+  const byId = new Map(rows.map((row) => [row.id.toLowerCase(), {
     id: row.id, objectTypeId: row.objectTypeId,
   }]))
   return unique.map((id) => {
@@ -114,9 +114,10 @@ export async function preflightInlineLinks(
   schema: LoadedSchema,
   links: readonly InlineLinkInput[] | undefined,
   sourceRecordId?: string,
+  bypassCache = false,
 ): Promise<void> {
   if (links === undefined || links.length === 0) return
-  const evaluator = await loadPolicyEvaluator(tx, ctx, policyRequests(ctx))
+  const evaluator = await loadPolicyEvaluator(tx, ctx, policyRequests(ctx), bypassCache)
   for (const link of links) {
     const relation = relationBySlug(schema, link.relationType)
     const records = await visibleRecords(
@@ -144,7 +145,7 @@ export async function reauthorizeAssertReplay(
     { scope: 'record' as const, id: record.id },
   ]
   const action = created ? 'create' as const : 'edit' as const
-  const evaluator = await loadPolicyEvaluator(tx, ctx, [{ resourceType: 'record', action, scopes }])
+  const evaluator = await loadPolicyEvaluator(tx, ctx, [{ resourceType: 'record', action, scopes }], true)
   const decision = evaluator.evaluate({ resourceType: 'record', action, scopes })
   if (!decision.allowed || decision.requiresApproval) {
     asInlineLinkPolicyError(new ServiceError(
@@ -152,7 +153,7 @@ export async function reauthorizeAssertReplay(
       'Record operation is not permitted', { resource: 'record', action },
     ))
   }
-  await preflightInlineLinks(tx, ctx, schema, links, recordId)
+  await preflightInlineLinks(tx, ctx, schema, links, recordId, true)
 }
 
 export async function createInlineLinkAuthorizer(
@@ -164,7 +165,7 @@ export async function createInlineLinkAuthorizer(
   return async (resolved: ResolvedLinkOperation, link: InlineLinkInput): Promise<void> => {
     const records = await visibleRecords(tx, ctx, resolved.endpointRecordIds)
     const relation = activeRelation(schema, resolved.relationTypeId)
-    evaluator ??= loadPolicyEvaluator(tx, ctx, policyRequests(ctx))
+    evaluator ??= loadPolicyEvaluator(tx, ctx, policyRequests(ctx), true)
     authorize(ctx, relation, records, link.data, await evaluator, true)
   }
 }

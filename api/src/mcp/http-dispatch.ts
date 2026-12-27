@@ -1,7 +1,15 @@
 import {
+  CallToolRequestParamsSchema,
   ErrorCode as McpErrorCode,
+  GetPromptRequestParamsSchema,
+  InitializeRequestParamsSchema,
+  JSONRPCErrorResponseSchema,
+  JSONRPCNotificationSchema,
+  JSONRPCRequestSchema,
+  JSONRPCResultResponseSchema,
   LATEST_PROTOCOL_VERSION,
   McpError,
+  ReadResourceRequestParamsSchema,
   SUPPORTED_PROTOCOL_VERSIONS,
   type Result,
   type ServerResult,
@@ -186,17 +194,11 @@ function handleInitialize(
   deps: AppDeps,
   exposure: ToolExposure,
 ): ServerResult | Result {
-  if (
-    params === undefined
-    || typeof params['protocolVersion'] !== 'string'
-    || !isPlainObject(params['capabilities'])
-    || !isPlainObject(params['clientInfo'])
-    || typeof params['clientInfo']['name'] !== 'string'
-    || typeof params['clientInfo']['version'] !== 'string'
-  ) {
+  const parsed = InitializeRequestParamsSchema.safeParse(params)
+  if (!parsed.success) {
     throw new McpError(McpErrorCode.InvalidParams, 'Invalid initialize parameters')
   }
-  const requested = params['protocolVersion']
+  const requested = parsed.data.protocolVersion
   const protocolVersion = SUPPORTED_VERSIONS_SET.has(requested) ? requested : LATEST_PROTOCOL_VERSION
   return decorateResult(
     {
@@ -227,15 +229,12 @@ async function dispatchMethod(
       return renderToolsListSse(exposure, deps.version, id)
 
     case 'tools/call': {
-      if (params === undefined || typeof params['name'] !== 'string') {
-        throw new McpError(McpErrorCode.InvalidParams, 'Invalid tools/call request: missing tool name')
-      }
-      const rawArgs = params['arguments']
-      if (rawArgs !== undefined && !isPlainObject(rawArgs)) {
-        throw new McpError(McpErrorCode.InvalidParams, 'Invalid tools/call request: arguments must be an object')
+      const parsed = CallToolRequestParamsSchema.safeParse(params)
+      if (!parsed.success || params === undefined) {
+        throw new McpError(McpErrorCode.InvalidParams, 'Invalid tools/call request')
       }
       const result = await staticTools.callDirect(
-        params['name'],
+        parsed.data.name,
         params,
         { ctx, deps },
         {
@@ -284,10 +283,11 @@ async function dispatchMethod(
 
     case 'resources/read': {
       if (exposure.kind !== 'all') throw new McpError(McpErrorCode.MethodNotFound, 'Method not found')
-      if (params === undefined || typeof params['uri'] !== 'string') {
+      const parsed = ReadResourceRequestParamsSchema.safeParse(params)
+      if (!parsed.success) {
         throw new McpError(McpErrorCode.InvalidParams, 'Invalid resources/read parameters')
       }
-      const result = await readResourceDirect(params['uri'], ctx, deps)
+      const result = await readResourceDirect(parsed.data.uri, ctx, deps)
       return sseResultFrame(decorateResult(result, deps.version, true, false), id)
     }
 
@@ -301,10 +301,11 @@ async function dispatchMethod(
 
     case 'prompts/get': {
       if (exposure.kind !== 'all') throw new McpError(McpErrorCode.MethodNotFound, 'Method not found')
-      if (params === undefined || typeof params['name'] !== 'string') {
+      const parsed = GetPromptRequestParamsSchema.safeParse(params)
+      if (!parsed.success) {
         throw new McpError(McpErrorCode.InvalidParams, 'Invalid prompts/get parameters')
       }
-      const result = getPromptDirect(params['name'], params['arguments'])
+      const result = getPromptDirect(parsed.data.name, parsed.data.arguments)
       return sseResultFrame(decorateResult(result, deps.version, false, false), id)
     }
 
@@ -365,14 +366,9 @@ export async function dispatchMcpHttp(
     return
   }
 
-  const method = body['method']
-  const id = body['id']
-  const hasValidId = typeof id === 'string' || typeof id === 'number'
-
   // Notification (method without id)
-  if (typeof method === 'string' && id === undefined) {
-    const rawParams = body['params']
-    if (rawParams !== undefined && !isPlainObject(rawParams)) {
+  if ('method' in body && !('id' in body)) {
+    if (!JSONRPCNotificationSchema.safeParse(body).success) {
       await sendJsonError(reply, 400, -32700, 'Parse error: Invalid JSON-RPC message')
       return
     }
@@ -385,8 +381,15 @@ export async function dispatchMcpHttp(
     return
   }
 
-  // Client JSON-RPC response (id with result or error, no method)
-  if (method === undefined && hasValidId && ('result' in body || 'error' in body)) {
+  // Client JSON-RPC response (result or error, no method)
+  if (!('method' in body) && ('result' in body || 'error' in body)) {
+    const validResponse = 'result' in body
+      ? JSONRPCResultResponseSchema.safeParse(body).success
+      : JSONRPCErrorResponseSchema.safeParse(body).success
+    if (!validResponse) {
+      await sendJsonError(reply, 400, -32700, 'Parse error: Invalid JSON-RPC message')
+      return
+    }
     const protocolFailure = validateProtocolVersion(request, reply)
     if (protocolFailure !== null) {
       await protocolFailure
@@ -397,16 +400,15 @@ export async function dispatchMcpHttp(
   }
 
   // Request (method + id)
-  if (typeof method !== 'string' || !hasValidId) {
+  const parsedRequest = JSONRPCRequestSchema.safeParse(body)
+  if (!parsedRequest.success) {
     await sendJsonError(reply, 400, -32700, 'Parse error: Invalid JSON-RPC message')
     return
   }
 
+  const { method, id } = parsedRequest.data
   const rawParams = body['params']
-  if (rawParams !== undefined && !isPlainObject(rawParams)) {
-    await sendJsonError(reply, 400, -32700, 'Parse error: Invalid JSON-RPC message')
-    return
-  }
+  const params = isPlainObject(rawParams) ? rawParams : undefined
 
   if (method !== 'initialize') {
     const protocolFailure = validateProtocolVersion(request, reply)
@@ -417,7 +419,7 @@ export async function dispatchMcpHttp(
   }
 
   try {
-    const frame = await dispatchMethod(method, rawParams, id, ctx, deps, exposure)
+    const frame = await dispatchMethod(method, params, id, ctx, deps, exposure)
     await sendSse(reply, frame)
   } catch (error) {
     await sendSse(reply, sseErrorFrame(error, id))

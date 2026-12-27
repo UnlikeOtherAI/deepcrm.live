@@ -12,9 +12,15 @@ export type { MetadataRows, SchemaLoadSource, TeamVersion } from './snapshot-hyd
 /**
  * Loads the team's schema_version and all schema metadata in a single
  * MVCC-consistent PostgreSQL query (replacing 13+ Prisma queries on cache miss).
+ *
+ * Note: all schema metadata timestamp columns are `TIMESTAMP(3) WITHOUT TIME ZONE`
+ * storing UTC (matching Prisma's PostgreSQL mapping), so `to_char(col, ...)`
+ * formats the stored UTC wall-clock fields identically under any session `TimeZone`.
+ * Do NOT apply `AT TIME ZONE 'UTC'` here, which converts `timestamp` to `timestamptz`
+ * and would shift output into the session time zone.
  */
 export async function loadSchemaSnapshotSql(
-  db: Db,
+  db: Pick<Db, '$queryRaw'>,
   tenant: TenantRef,
 ): Promise<{ team: TeamVersion; rows: MetadataRows } | null> {
   const rows = await db.$queryRaw<RawSnapshot[]>`
@@ -92,11 +98,15 @@ export async function loadSchemaSnapshotSql(
                           'createdAt', to_char(dep.created_at, 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
                         ))
                         FROM attribute_derivation_dependencies dep
-                        WHERE dep.attribute_id = d.attribute_id
+                        WHERE dep.organization_id = t.organization_id
+                          AND dep.team_id = t.id
+                          AND dep.attribute_id = d.attribute_id
                       ), '[]'::jsonb)
                     )
                     FROM attribute_derivations d
-                    WHERE d.attribute_id = a.id
+                    WHERE d.organization_id = t.organization_id
+                      AND d.team_id = t.id
+                      AND d.attribute_id = a.id
                   )
                 )
                 ORDER BY a.position ASC
@@ -337,7 +347,10 @@ export async function loadSchemaSnapshotSql(
           ORDER BY mr.object_type_id ASC, mr.position ASC
         )
         FROM matching_rules mr
-        JOIN matching_rule_generations g ON g.id = mr.generation_id
+        JOIN matching_rule_generations g
+          ON g.id = mr.generation_id
+          AND g.organization_id = t.organization_id
+          AND g.team_id = t.id
         WHERE mr.organization_id = t.organization_id AND mr.team_id = t.id
       ), '[]'::jsonb) AS "matchingRules"
     FROM teams t

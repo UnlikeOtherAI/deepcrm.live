@@ -12,6 +12,7 @@ import {
   loadSchemaFromSource,
   type SchemaLoadSource,
 } from '../../src/schema/load.js'
+import { loadSchemaSnapshotSql } from '../../src/schema/snapshot-sql.js'
 
 const databaseUrl = process.env.DATABASE_URL
 if (databaseUrl === undefined) throw new Error('DATABASE_URL is required for schema loader tests')
@@ -321,5 +322,26 @@ describe('schema loader', () => {
     }
     expect((await loadSchema(db, target)).objectTypes.map((objectType) => objectType.slug))
       .toEqual(['after_cache'])
+  })
+
+  it('hydrates UTC timestamps identically even when the Postgres session TimeZone is non-UTC', async () => {
+    const target = await tenant()
+    await db.$transaction((tx) => defineObjectType(tx, target, actor, {
+      slug: 'tz_probe',
+      singularName: 'TZ Probe',
+      pluralName: 'TZ Probes',
+      description: 'Non-UTC session timezone verification',
+    }))
+    const expected = await db.objectType.findFirstOrThrow({
+      where: { organizationId: target.organizationId, teamId: target.teamId, slug: 'tz_probe' },
+      select: { createdAt: true, updatedAt: true },
+    })
+    const snapshot = await db.$transaction(async (tx) => {
+      await tx.$executeRaw`SET LOCAL TIME ZONE 'America/New_York'`
+      return loadSchemaSnapshotSql(tx, target)
+    })
+    const loaded = snapshot?.rows.objectTypes.find((ot) => ot.slug === 'tz_probe')
+    expect(loaded?.createdAt.toISOString()).toBe(expected.createdAt.toISOString())
+    expect(loaded?.updatedAt.toISOString()).toBe(expected.updatedAt.toISOString())
   })
 })

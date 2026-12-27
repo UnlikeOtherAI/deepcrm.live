@@ -27,7 +27,6 @@ export type TenantResolution = {
   schemaVersion: number
   policyVersion: number
   policyRevision?: string
-  activeWebhookCount?: number
   writeGuard?: WriteGuardPolicy
 }
 
@@ -212,8 +211,8 @@ async function enqueueWebhookResumeIfSubscribed(
       ${idempotencyKey},
       6,
       ${visibleAt},
-      CURRENT_TIMESTAMP,
-      CURRENT_TIMESTAMP
+      clock_timestamp() AT TIME ZONE 'UTC',
+      clock_timestamp() AT TIME ZONE 'UTC'
     WHERE EXISTS (
       SELECT 1 FROM webhooks w
       WHERE w.organization_id = ${organizationId}::uuid
@@ -343,15 +342,13 @@ export async function resolveCachedDelegatedAndRecordSeen(
   const needResume = row.activeWebhookCount > 0
     && getBoundedDbMap(webhookResumeBucketByDb, deps.db).get(livenessKey) !== bucket
 
-  if (needLastSeenWrite && needResume) {
-    await Promise.all([
-      writePrincipalLastSeen(deps.db, row.teamId, principal.uoaUserId, now),
-      enqueueWebhookResumeIfSubscribed(deps.db, row.organizationId, row.teamId, principal.uoaUserId, bucket),
-    ])
-  } else if (needLastSeenWrite) {
+  if (needLastSeenWrite) {
     await writePrincipalLastSeen(deps.db, row.teamId, principal.uoaUserId, now)
-  } else if (needResume) {
-    await enqueueWebhookResumeIfSubscribed(deps.db, row.organizationId, row.teamId, principal.uoaUserId, bucket)
+  }
+  if (needResume) {
+    await enqueueWebhookResumeIfSubscribed(
+      deps.db, row.organizationId, row.teamId, principal.uoaUserId, bucket,
+    )
   }
 
   return {
@@ -360,7 +357,6 @@ export async function resolveCachedDelegatedAndRecordSeen(
     schemaVersion: row.schemaVersion,
     policyVersion: row.policyVersion,
     policyRevision: row.policyRevision,
-    activeWebhookCount: row.activeWebhookCount,
     writeGuard: {
       rejectedOrigins: row.rejectedOrigins,
       requireOrigin: row.requireOrigin,

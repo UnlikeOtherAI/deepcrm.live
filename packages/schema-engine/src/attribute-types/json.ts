@@ -16,30 +16,34 @@ const MAX_JSON_DEPTH = 100
 const MAX_VALIDATORS = 100
 const validators = new Map<string, ValidateFunction>()
 let compilationCount = 0
-let sharedAjv: Ajv2020Type | undefined
+let cachedAjv2020Ctor: Ajv2020Constructor | undefined
 const require = createRequire(import.meta.url)
 
 function loadAjv2020Constructor(): Ajv2020Constructor {
+  if (cachedAjv2020Ctor !== undefined) return cachedAjv2020Ctor
   const loaded: unknown = require('ajv/dist/2020.js')
-  if (typeof loaded === 'function') return loaded as Ajv2020Constructor
+  if (typeof loaded === 'function') {
+    cachedAjv2020Ctor = loaded as Ajv2020Constructor
+    return cachedAjv2020Ctor
+  }
   if (typeof loaded === 'object' && loaded !== null && 'default' in loaded) {
     const def = (loaded as { default: unknown }).default
-    if (typeof def === 'function') return def as Ajv2020Constructor
+    if (typeof def === 'function') {
+      cachedAjv2020Ctor = def as Ajv2020Constructor
+      return cachedAjv2020Ctor
+    }
   }
   throw new Error('Failed to load Ajv2020 constructor')
 }
 
-function getSharedAjv(): Ajv2020Type {
-  if (sharedAjv === undefined) {
-    const Ajv2020Ctor = loadAjv2020Constructor()
-    sharedAjv = new Ajv2020Ctor({
-      allErrors: true,
-      strict: true,
-      loadSchema: undefined,
-      addUsedSchema: false,
-    }).addFormat('date', (value: string) => GregorianDateSchema.safeParse(value).success)
-  }
-  return sharedAjv
+function createDisposableAjv(): Ajv2020Type {
+  const Ajv2020Ctor = loadAjv2020Constructor()
+  return new Ajv2020Ctor({
+    allErrors: true,
+    strict: true,
+    loadSchema: undefined,
+    addUsedSchema: false,
+  }).addFormat('date', (value: string) => GregorianDateSchema.safeParse(value).success)
 }
 
 type Inspection = { value: JsonValue; canonical: string } | { reason: string }
@@ -164,13 +168,10 @@ function compiledValidator(canonical: string): ValidateFunction {
   if (typeof clonedSchema !== 'object' || clonedSchema === null || Array.isArray(clonedSchema)) {
     throw new Error('JSON Schema must be an object')
   }
-  const ajv = getSharedAjv()
-  let validator: ValidateFunction
-  try {
-    validator = ajv.compile(clonedSchema)
-  } finally {
-    ajv.removeSchema(clonedSchema)
-  }
+  // Use a disposable Ajv instance per cache miss so evicted validators and
+  // their code-generation scopes become GC-eligible instead of accumulating
+  // inside a singleton compiler's scope.
+  const validator = createDisposableAjv().compile(clonedSchema)
   compilationCount += 1
   validators.set(canonical, validator)
   if (validators.size > MAX_VALIDATORS) {

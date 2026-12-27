@@ -216,4 +216,37 @@ describe('streamable HTTP MCP transport', () => {
     await app.close()
     await deps.db.$disconnect()
   })
+
+  it('enforces SDK JSON-RPC envelope validation and preserves InvalidParams on tasks/*', async () => {
+    const headers = {
+      Accept: 'application/json, text/event-stream',
+      'Content-Type': 'application/json',
+    }
+    const fractional = await fetch(serverUrl, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1.5, method: 'ping' }),
+    })
+    expect(fractional.status).toBe(400)
+
+    const malformedResponse = await fetch(serverUrl, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, result: {}, error: { code: -1, message: 'bad' } }),
+    })
+    expect(malformedResponse.status).toBe(400)
+
+    const missingTaskId = await fetch(serverUrl, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ jsonrpc: '2.0', id: 99, method: 'tasks/get', params: {} }),
+    })
+    expect(missingTaskId.status).toBe(200)
+    const envelope = await readSseEnvelope(missingTaskId)
+    expect(envelope).toMatchObject({
+      jsonrpc: '2.0',
+      id: 99,
+      error: { code: -32602 },
+    })
+  })
 })

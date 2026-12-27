@@ -33,6 +33,7 @@ function taskId(value: unknown): string {
 }
 
 function protocolError(error: unknown): never {
+  if (error instanceof McpError) throw error
   if (isServiceError(error)) {
     throw new McpError(McpErrorCode.InvalidParams, error.message, {
       code: error.code,

@@ -183,6 +183,7 @@ function attributeFilter(
   schema: LoadedSchema,
   objectType: LoadedObjectType,
   filter: Extract<QueryFilter, { attribute: string }>,
+  underNot = false,
 ): Prisma.Sql {
   const attribute = activeAttribute(schema, objectType, filter.attribute)
   const { op } = filter
@@ -239,7 +240,8 @@ function attributeFilter(
     const object = attribute.isMulti || ['currency', 'location', 'personal_name', 'actor_reference'].includes(attribute.type)
     const rawValues = filter.value.map((item) => stored(attribute, item))
     if (
-      op === 'in'
+      !underNot
+      && op === 'in'
       && !attribute.isMulti
       && exactGinScalars.has(attribute.type)
       && rawValues.length <= MAX_GIN_IN_VALUES
@@ -259,7 +261,7 @@ function attributeFilter(
     return Prisma.sql`${valueExpression(attribute)} BETWEEN ${orderedValue(attribute, low)} AND ${orderedValue(attribute, high)}`
   }
   const value = stored(attribute, filter.value)
-  if (op === 'eq' && !attribute.isMulti) {
+  if (!underNot && op === 'eq' && !attribute.isMulti) {
     if (exactGinScalars.has(attribute.type)) {
       return Prisma.sql`r.data @> ${jsonParam({ [attribute.slug]: value })}`
     }
@@ -347,16 +349,16 @@ function nodeCount(filter: QueryFilter): number {
 }
 function filters(
   schema: LoadedSchema, objectType: LoadedObjectType, filter: QueryFilter,
-  ctx: ActorContext, depth = 1,
+  ctx: ActorContext, depth = 1, underNot = false,
 ): Prisma.Sql {
   if (depth > 8) failure('filter_limit')
   if (depth === 1 && (nodeCount(filter) > 100 || Buffer.byteLength(canonicalJson(filter), 'utf8') > 16_384)) {
     failure('filter_limit')
   }
-  if ('and' in filter) return filter.and.length === 0 ? failure('empty_logical') : Prisma.sql`(${Prisma.join(filter.and.map((item) => filters(schema, objectType, item, ctx, depth + 1)), ' AND ')})`
-  if ('or' in filter) return filter.or.length === 0 ? failure('empty_logical') : Prisma.sql`(${Prisma.join(filter.or.map((item) => filters(schema, objectType, item, ctx, depth + 1)), ' OR ')})`
-  if ('not' in filter) return Prisma.sql`NOT (${filters(schema, objectType, filter.not, ctx, depth + 1)})`
-  if ('attribute' in filter) return attributeFilter(schema, objectType, filter)
+  if ('and' in filter) return filter.and.length === 0 ? failure('empty_logical') : Prisma.sql`(${Prisma.join(filter.and.map((item) => filters(schema, objectType, item, ctx, depth + 1, underNot)), ' AND ')})`
+  if ('or' in filter) return filter.or.length === 0 ? failure('empty_logical') : Prisma.sql`(${Prisma.join(filter.or.map((item) => filters(schema, objectType, item, ctx, depth + 1, underNot)), ' OR ')})`
+  if ('not' in filter) return Prisma.sql`NOT (${filters(schema, objectType, filter.not, ctx, depth + 1, true)})`
+  if ('attribute' in filter) return attributeFilter(schema, objectType, filter, underNot)
   if ('system' in filter) return systemFilter(filter)
   if ('linked_to' in filter) return linked(schema, filter)
   if ('quality' in filter) return qualityFilterPredicate(ctx, schema, objectType, filter.quality)

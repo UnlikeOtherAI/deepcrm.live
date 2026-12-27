@@ -221,7 +221,7 @@ function agentReferenceAllowed(ctx: ActorContext, id: string): boolean {
 }
 
 export async function validateActorReferences(
-  db: Db,
+  db: Pick<Db, 'principalLastSeen'>,
   ctx: ActorContext,
   schema: LoadedSchema,
   input: RecordInput,

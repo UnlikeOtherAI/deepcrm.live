@@ -1,6 +1,10 @@
 import { onBehalfOfUserId, type ActorContext } from '@deepcrm/schemas'
 
-import { writeChangeRows } from '../change-log.js'
+import {
+  writeChangeRows,
+  writeChangeRowsWithTeamState,
+  type ChangeWriteTeamState,
+} from '../change-log.js'
 
 import type { RecordTx } from '../schema/tx.js'
 import { canonicalJson, type JsonValue } from './json.js'
@@ -52,6 +56,19 @@ export function createChanges(after: DiffInput, recordId: string): ChangeIntent[
     changes.push({ recordId, kind: 'set', attributeSlug: slug, relationTypeId: null, linkId: null, groupId: null, oldValue: null, newValue: value, snapshot: null, resultingVersion: 1, reason: null })
   }
   return changes
+}
+
+export type { ChangeWriteTeamState } from '../change-log.js'
+
+export async function writeChangesWithTeamState(
+  tx: RecordTx,
+  ctx: ActorContext,
+  changes: readonly ChangeIntent[],
+): Promise<{ sequences: number[]; teamState?: ChangeWriteTeamState }> {
+  return writeChangeRowsWithTeamState(tx, {
+    tenant: ctx.tenant, actor: ctx.actor, onBehalfOf: onBehalfOfUserId(ctx),
+    requestId: ctx.requestId, provenance: ctx.provenance,
+  }, changes)
 }
 
 export async function writeChanges(

@@ -2,10 +2,15 @@ import { tenantWhere } from '@deepcrm/db'
 import { ErrorCode, ServiceError, onBehalfOfUserId, type ActorContext } from '@deepcrm/schemas'
 
 import { computeDisplayName } from './display-name.js'
-import { createChanges, diffChanges, type ChangeIntent, writeChanges } from './changes.js'
-import { canonicalJsonValue, type JsonValue } from './json.js'
-import { planRecordMetadata, replaceVisibilityGrants, requestedVisibility, type RecordMetadataInput } from './metadata.js'
-import { enforceWriteGuard, type WriteGuardPolicy } from './write-guard.js'
+import {
+  createChanges,
+  diffChanges,
+  type ChangeIntent,
+  writeChangesWithTeamState,
+} from './changes.js'
+import { canonicalJsonValue } from './json.js'
+import { planRecordMetadata, replaceVisibilityGrants, requestedVisibility } from './metadata.js'
+import { enforceWriteGuard } from './write-guard.js'
 import {
   lockKeys, lockLinkTopology, lockRecords, lockTopologyAndRecords, lockTopologySharedAndRecords,
 } from './locks.js'
@@ -14,70 +19,40 @@ import {
   type FinalMatchingRecord, type MatchCandidateFact,
 } from '../matching/index.js'
 import {
-  findUniqueRecord, keyHash, normalizedAttributeValue, syncUniqueKeys, uniqueKeysChanged,
+  keyHash, normalizedAttributeValue, syncUniqueKeys, uniqueKeysChanged,
 } from './unique-keys.js'
 import { validateRecordData } from './validate.js'
 import { canSee, type QueryPolicyHints } from './visibility.js'
-import type { LinkIntent } from './types.js'
 import { linkRecords } from '../links/mutate.js'
-import type { ResolvedLinkOperation } from '../links/types.js'
 import type { LoadedObjectType, LoadedSchema } from '../schema/load.js'
 import type { RecordTx } from '../schema/tx.js'
+import type {
+  AssertRecordInput,
+  AssertResolvedActionHandler,
+  CreateRecordInput,
+  InlineLinkInput,
+  LinkWriteResult,
+  LinkWriter,
+  RecordData,
+  RecordWriteResult,
+  StoredRecordRow,
+  UpdateRecordInput,
+} from './write-types.js'
 
-export type LinkWriter = {
-  apply(
-    tx: RecordTx, ctx: ActorContext, schema: LoadedSchema, recordId: string, linkOps: readonly LinkIntent[],
-  ): Promise<LinkWriteResult>
-  delete(tx: RecordTx, ctx: ActorContext, schema: LoadedSchema, recordId: string): Promise<LinkWriteResult>
-  restore(
-    tx: RecordTx, ctx: ActorContext, schema: LoadedSchema, recordId: string, deleteSnapshot: JsonValue,
-  ): Promise<LinkWriteResult>
-}
+export type {
+  AssertRecordInput,
+  AssertResolvedAction,
+  AssertResolvedActionHandler,
+  CreateRecordInput,
+  InlineLinkAuthorizer,
+  InlineLinkInput,
+  LinkWriteResult,
+  LinkWriter,
+  RecordWriteResult,
+  UpdateRecordInput,
+} from './write-types.js'
 
-export type LinkWriteResult = {
-  changes: readonly ChangeIntent[]
-  touchedRecordIds: readonly string[]
-  snapshot?: JsonValue
-}
-
-export type AssertResolvedAction =
-  | { action: 'create'; objectTypeId: string; recordId: null }
-  | { action: 'edit'; objectTypeId: string; recordId: string }
-
-export type AssertResolvedActionHandler = (resolution: AssertResolvedAction) => Promise<void>
-
-type Data = Record<string, JsonValue>
-type StoredRecordRow = {
-  id: string; objectTypeId: string; version: number; data: unknown; displayName: string
-  ownerType: 'human' | 'agent' | 'system' | null; ownerId: string | null
-  visibility: 'team' | 'users' | 'private'; createdOnBehalfOf: string | null; origin: string | null
-  lastActivityAt: Date | null; createdAt: Date; updatedAt: Date; deletedAt: Date | null
-}
-export type RecordWriteResult = {
-  record: Omit<StoredRecordRow, 'data'> & { data: Data }; created: boolean; changed: boolean
-  changes: readonly ChangeIntent[]; sequences: readonly number[]; touchedRecordIds: readonly string[]
-  duplicates: readonly MatchCandidateFact[]
-}
-
-export type InlineLinkInput = {
-  relationType: string; toRecordId: string; data?: Record<string, unknown>; label?: string
-}
-export type InlineLinkAuthorizer = (resolved: ResolvedLinkOperation, link: InlineLinkInput) => Promise<void>
-type RecordMetadata = RecordMetadataInput
-export type CreateRecordInput = {
-  objectType: string; data: Record<string, unknown>; links?: readonly InlineLinkInput[];
-  inlineLinkAuthorizer?: InlineLinkAuthorizer; reason?: string;
-  policyHints?: QueryPolicyHints; writeGuard?: WriteGuardPolicy
-} & RecordMetadata
-export type UpdateRecordInput = {
-  recordId: string; data: Record<string, unknown>; links?: readonly InlineLinkInput[];
-  inlineLinkAuthorizer?: InlineLinkAuthorizer; expectedVersion?: number; reason?: string;
-  policyHints?: QueryPolicyHints; writeGuard?: WriteGuardPolicy; requireVisible?: boolean;
-  authorizeLoadedRecord?: (record: { id: string; objectTypeId: string }) => Promise<void>;
-  /** `waived` only for the three system consent attributes (schema-engine §4d′). */
-  originRequirement?: 'waived'
-} & RecordMetadata
-export type AssertRecordInput = CreateRecordInput & { matchAttribute: string; expectedVersion?: number }
+type Data = RecordData
 
 function object(schema: LoadedSchema, slug: string): LoadedObjectType {
   const result = schema.objectTypesBySlug.get(slug)
@@ -156,9 +131,10 @@ async function finish(
 ): Promise<RecordWriteResult> {
   const allChanges = [...changes, ...linkResult.changes]
     .map((change) => ({ ...change, reason: reason ?? change.reason }))
-  const sequences = await writeChanges(tx, ctx, allChanges)
+  const { sequences, teamState } = await writeChangesWithTeamState(tx, ctx, allChanges)
   return {
     record: output(record, canonicalData), created, changed: true, changes: allChanges, sequences,
+    ...(teamState === undefined ? {} : { teamState }),
     touchedRecordIds: [...new Set([record.id, ...linkResult.touchedRecordIds])].sort(),
     duplicates: [],
   }
@@ -413,6 +389,27 @@ export function updateRecord(
 
 export { deleteRecord, restoreRecord } from './lifecycle.js'
 
+async function resolveAssertMatches(
+  tx: RecordTx,
+  tenant: { organizationId: string; teamId: string },
+  attributeId: string,
+  hashes: readonly string[],
+  firstHash: string,
+): Promise<{ existingId: string | null; otherIds: string[] }> {
+  const matchedKeys = await tx.recordUniqueKey.findMany({
+    where: { ...tenantWhere(tenant), attributeId, normalizedHash: { in: [...hashes] } },
+    select: { normalizedHash: true, recordId: true },
+  })
+  const matchedByHash = new Map(matchedKeys.map((row) => [row.normalizedHash, row.recordId]))
+  const existingId = matchedByHash.get(firstHash) ?? null
+  const otherIds = new Set<string>()
+  for (const hash of hashes.slice(1)) {
+    const candidateId = matchedByHash.get(hash) ?? null
+    if (candidateId !== null && candidateId !== existingId) otherIds.add(candidateId)
+  }
+  return { existingId, otherIds: [...otherIds].sort() }
+}
+
 export async function assertRecord(
   tx: RecordTx,
   ctx: ActorContext,
@@ -437,10 +434,10 @@ export async function assertRecord(
   await lockKeys(tx, ctx.tenant.teamId, hashes.map((hash) => `${attribute.id}:${hash}`))
   const firstHash = hashes[0]
   if (firstHash === undefined) throw new ServiceError(ErrorCode.INTERNAL, 'Match key is missing')
-  const existingId = await findUniqueRecord(tx, ctx.tenant, attribute.id, firstHash)
-  if (existingId !== null && input.expectedVersion !== undefined) {
+  const initial = await resolveAssertMatches(tx, ctx.tenant, attribute.id, hashes, firstHash)
+  if (initial.existingId !== null && input.expectedVersion !== undefined) {
     const existing = await tx.record.findFirst({
-      where: { ...tenantWhere(ctx.tenant), id: existingId },
+      where: { ...tenantWhere(ctx.tenant), id: initial.existingId },
       select: { version: true },
     })
     if (existing !== null && existing.version > input.expectedVersion) {
@@ -449,20 +446,16 @@ export async function assertRecord(
       })
     }
   }
-  const otherIds = new Set<string>()
-  for (const hash of hashes.slice(1)) {
-    const candidateId = await findUniqueRecord(tx, ctx.tenant, attribute.id, hash)
-    if (candidateId !== null && candidateId !== existingId) otherIds.add(candidateId)
-  }
-  if (otherIds.size > 0) {
+  if (initial.otherIds.length > 0) {
     throw new ServiceError(ErrorCode.DUPLICATE_FOUND, 'Multiple records match assert values', {
-      record_ids: [...otherIds].sort(),
+      record_ids: initial.otherIds,
     })
   }
-  if (existingId !== null) {
-    await onResolved({ action: 'edit', objectTypeId: objectType.id, recordId: existingId })
+  if (initial.existingId !== null) {
+    await onResolved({ action: 'edit', objectTypeId: objectType.id, recordId: initial.existingId })
     return updateRecordInternal(tx, ctx, schema, {
-      recordId: existingId, data: input.data, links: input.links, inlineLinkAuthorizer: input.inlineLinkAuthorizer,
+      recordId: initial.existingId, data: input.data, links: input.links,
+      inlineLinkAuthorizer: input.inlineLinkAuthorizer,
       owner: input.owner, visibility: input.visibility, visibleTo: input.visibleTo, origin: input.origin,
       expectedVersion: input.expectedVersion, reason: input.reason,
       policyHints: input.policyHints, writeGuard: input.writeGuard,
@@ -483,11 +476,17 @@ export async function assertRecord(
   } catch (error) {
     await tx.$executeRaw`ROLLBACK TO SAVEPOINT assert_create`
     if (!(error instanceof ServiceError) || error.code !== ErrorCode.DUPLICATE_FOUND) throw error
-    const retriedId = await findUniqueRecord(tx, ctx.tenant, attribute.id, firstHash)
-    if (retriedId === null) throw error
-    await onResolved({ action: 'edit', objectTypeId: objectType.id, recordId: retriedId })
+    const retried = await resolveAssertMatches(tx, ctx.tenant, attribute.id, hashes, firstHash)
+    if (retried.otherIds.length > 0) {
+      throw new ServiceError(ErrorCode.DUPLICATE_FOUND, 'Multiple records match assert values', {
+        record_ids: retried.otherIds,
+      })
+    }
+    if (retried.existingId === null) throw error
+    await onResolved({ action: 'edit', objectTypeId: objectType.id, recordId: retried.existingId })
     return updateRecordInternal(tx, ctx, schema, {
-      recordId: retriedId, data: input.data, links: input.links, inlineLinkAuthorizer: input.inlineLinkAuthorizer,
+      recordId: retried.existingId, data: input.data, links: input.links,
+      inlineLinkAuthorizer: input.inlineLinkAuthorizer,
       owner: input.owner, visibility: input.visibility, visibleTo: input.visibleTo, origin: input.origin,
       expectedVersion: input.expectedVersion, reason: input.reason,
       policyHints: input.policyHints, writeGuard: input.writeGuard,

@@ -25,7 +25,7 @@ async function lock(tx: RecordTx, namespace: number, teamId: string, keys: reado
 }
 
 export function lockRecords(tx: RecordTx, teamId: string, recordIds: readonly string[]): Promise<void> {
-  return lock(tx, RECORD_LOCK_NAMESPACE, teamId, recordIds)
+  return lock(tx, RECORD_LOCK_NAMESPACE, teamId, recordIds.map((id) => id.toLowerCase()))
 }
 
 export function lockKeys(tx: RecordTx, teamId: string, keys: readonly string[]): Promise<void> {
@@ -47,7 +47,7 @@ export async function lockTopologyAndRecords(
   teamId: string,
   recordIds: readonly string[],
 ): Promise<void> {
-  const ordered = sorted(recordIds)
+  const ordered = sorted(recordIds.map((id) => id.toLowerCase()))
   if (ordered.length === 0) return lockLinkTopology(tx, teamId)
   const namespaces = [LINK_TOPOLOGY_LOCK_NAMESPACE, ...ordered.map(() => RECORD_LOCK_NAMESPACE)]
   const keys = [`${teamId}:topology`, ...ordered.map((id) => `${teamId}:${id}`)]
@@ -71,7 +71,7 @@ export async function lockTopologySharedAndRecords(
   teamId: string,
   recordIds: readonly string[],
 ): Promise<void> {
-  const ordered = sorted(recordIds)
+  const ordered = sorted(recordIds.map((id) => id.toLowerCase()))
   const keys = ordered.map((id) => `${teamId}:${id}`)
   await tx.$executeRaw`
     WITH topo AS MATERIALIZED (

@@ -422,4 +422,40 @@ describe('query run', () => {
     }
     expect(rejected).toBe(true)
   })
+
+  it('preserves SQL UNKNOWN semantics for NOT over eq and in when the attribute is absent', async () => {
+    const value = await fixture()
+    const missingDate = await db.record.create({ data: {
+      organizationId: value.tenant.organizationId,
+      teamId: value.tenant.teamId,
+      objectTypeId: value.deal.id,
+      data: { name: 'No Date Deal', stage: 'qualified' },
+      displayName: 'No Date Deal',
+      createdByType: 'system',
+      createdById: 'query-run',
+    } })
+    const presentDate = await db.record.create({ data: {
+      organizationId: value.tenant.organizationId,
+      teamId: value.tenant.teamId,
+      objectTypeId: value.deal.id,
+      data: { name: 'Has Date Deal', stage: 'qualified', close_date: '2026-09-15' },
+      displayName: 'Has Date Deal',
+      createdByType: 'system',
+      createdById: 'query-run',
+    } })
+
+    const notEq = await queryRecords(db, value.tenant, value.ctx, value.schema, value.deal, {
+      filter: { not: { attribute: 'close_date', op: 'eq', value: '2026-01-01' } },
+      limit: 100,
+    })
+    expect(notEq.records.map((r) => r.id)).toContain(presentDate.id)
+    expect(notEq.records.map((r) => r.id)).not.toContain(missingDate.id)
+
+    const notIn = await queryRecords(db, value.tenant, value.ctx, value.schema, value.deal, {
+      filter: { not: { attribute: 'close_date', op: 'in', value: ['2026-01-01', '2026-02-01'] } },
+      limit: 100,
+    })
+    expect(notIn.records.map((r) => r.id)).toContain(presentDate.id)
+    expect(notIn.records.map((r) => r.id)).not.toContain(missingDate.id)
+  })
 })

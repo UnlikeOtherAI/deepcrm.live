@@ -53,7 +53,7 @@ export async function batchAllowedRecordIds(
   for (const record of visibleRecords) {
     const decision = evaluator.evaluate(visibleRecordRequest(ctx, record))
     if (decision.allowed && !decision.requiresApproval) {
-      allowed.add(record.id)
+      allowed.add(record.id.toLowerCase())
     } else if (decision.requiresApproval) {
       throw new ServiceError(ErrorCode.APPROVAL_REQUIRED, 'Record access is not permitted')
     }
@@ -67,25 +67,25 @@ export async function filterVisibleFileLinkRows<T extends { recordId: string | n
   rows: readonly T[],
 ): Promise<T[]> {
   if (rows.length === 0) return []
-  const eventIds = [...new Set(rows.flatMap((row) => (row.eventId === null ? [] : [row.eventId])))]
+  const eventIds = [...new Set(rows.flatMap((row) => (row.eventId === null ? [] : [row.eventId.toLowerCase()])))]
   const linkedEvents = eventIds.length === 0
     ? []
     : await deps.db.event.findMany({
       where: { ...tenantWhere(ctx.tenant), id: { in: eventIds } },
       select: { id: true, subjectRecordId: true },
     })
-  const eventsById = new Map(linkedEvents.map((event) => [event.id, event]))
+  const eventsById = new Map(linkedEvents.map((event) => [event.id.toLowerCase(), event]))
   const recordIds = [
-    ...rows.flatMap((row) => (row.recordId === null ? [] : [row.recordId])),
-    ...linkedEvents.flatMap((event) => (event.subjectRecordId === null ? [] : [event.subjectRecordId])),
+    ...rows.flatMap((row) => (row.recordId === null ? [] : [row.recordId.toLowerCase()])),
+    ...linkedEvents.flatMap((event) => (event.subjectRecordId === null ? [] : [event.subjectRecordId.toLowerCase()])),
   ]
   const allowedRecords = await batchAllowedRecordIds(deps, ctx, recordIds)
   return rows.filter((row) => {
-    if (row.recordId !== null && !allowedRecords.has(row.recordId)) return false
+    if (row.recordId !== null && !allowedRecords.has(row.recordId.toLowerCase())) return false
     if (row.eventId !== null) {
-      const event = eventsById.get(row.eventId)
+      const event = eventsById.get(row.eventId.toLowerCase())
       if (event === undefined) return false
-      if (event.subjectRecordId !== null && !allowedRecords.has(event.subjectRecordId)) return false
+      if (event.subjectRecordId !== null && !allowedRecords.has(event.subjectRecordId.toLowerCase())) return false
     }
     return true
   })

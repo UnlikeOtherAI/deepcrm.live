@@ -17,8 +17,10 @@ export function visibleWhere(ctx: ActorContext): Prisma.RecordWhereInput {
   }
 }
 
+type RecordDb = Pick<Db, 'record'>
+
 export async function findVisibleRecord(
-  db: Db,
+  db: RecordDb,
   ctx: ActorContext,
   recordId: string,
 ): Promise<VisibleRecord | null> {
@@ -29,30 +31,32 @@ export async function findVisibleRecord(
 }
 
 export async function findVisibleRecords(
-  db: Db,
+  db: RecordDb,
   ctx: ActorContext,
   recordIds: readonly string[],
 ): Promise<readonly VisibleRecord[]> {
   if (recordIds.length === 0) return []
+  const normalized = [...new Set(recordIds.map((id) => id.toLowerCase()))]
   return db.record.findMany({
     where: {
       ...visibleWhere(ctx),
-      id: { in: [...new Set(recordIds)] },
+      id: { in: normalized },
     },
     select: { id: true, objectTypeId: true },
   })
 }
 
 export async function findVisibleLiveRecords(
-  db: Db,
+  db: RecordDb,
   ctx: ActorContext,
   recordIds: readonly string[],
 ): Promise<readonly VisibleRecord[]> {
   if (recordIds.length === 0) return []
+  const normalized = [...new Set(recordIds.map((id) => id.toLowerCase()))]
   return db.record.findMany({
     where: {
       ...visibleWhere(ctx),
-      id: { in: [...new Set(recordIds)] },
+      id: { in: normalized },
       deletedAt: null,
       mergedIntoId: null,
     },
@@ -62,7 +66,7 @@ export async function findVisibleLiveRecords(
 }
 
 export async function requireVisibleRecord(
-  db: Db,
+  db: RecordDb,
   ctx: ActorContext,
   recordId: string,
 ): Promise<VisibleRecord> {
@@ -117,8 +121,9 @@ export async function redactInvisibleDuplicate(
   ) throw error
   const recordIds = error.details['record_ids']
   if (Array.isArray(recordIds) && recordIds.every((id): id is string => typeof id === 'string')) {
-    const visible = await findVisibleLiveRecords(db, ctx, recordIds)
-    if (visible.length === recordIds.length) throw error
+    const unique = new Set(recordIds.map((id) => id.toLowerCase()))
+    const visible = await findVisibleLiveRecords(db, ctx, [...unique])
+    if (visible.length === unique.size) throw error
   }
   const details = { ...error.details }
   delete details['record_id']

@@ -14,7 +14,7 @@ import { parseAppKeys, parseAppRegistry, verifyAppKey, type AppRegistry } from '
 import { authenticate, type AuthenticateOptions, type AuthenticationResult } from './authenticate.js'
 import { readInboundHeaders } from './headers.js'
 import { SeenSet } from './seen-set.js'
-import { resolveRole } from './uoa-delegation.js'
+import { resolveRole, verifyUoaDelegation } from './uoa-delegation.js'
 
 const NOW = new Date('2026-08-24T12:00:00.000Z')
 const NOW_SECONDS = Math.floor(NOW.getTime() / 1000)
@@ -450,5 +450,18 @@ describe('inbound auth primitives', () => {
     expect(seen.consume('request_1', NOW)).toBe(true)
     expect(seen.consume('request_1', new Date(NOW.getTime() + 299_999))).toBe(false)
     expect(seen.consume('request_1', new Date(NOW.getTime() + 300_000))).toBe(true)
+  })
+
+  it('evicts cached delegation tokens immediately when their signing key leaves the JWKS', async () => {
+    const token = await signDelegation()
+    let activeJwks: JWTVerifyGetKey = uoaJwks
+    const mutableJwks: JWTVerifyGetKey = (header, input) => activeJwks(header, input)
+    const opts = { jwks: mutableJwks, issuer: UOA_ISSUER, audience: API_AUDIENCE, now: NOW }
+
+    const first = await verifyUoaDelegation(token, opts)
+    expect(first.sub).toBe('usr_uoa')
+
+    activeJwks = createLocalJWKSet({ keys: [] })
+    await expect(verifyUoaDelegation(token, opts)).rejects.toThrow()
   })
 })

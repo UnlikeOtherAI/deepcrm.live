@@ -32,17 +32,23 @@ type SerializedChangeRow = {
   resulting_version: number
 }
 
+export type ChangeWriteTeamState = {
+  schemaVersion: number
+  activeWebhookCount: number
+}
+
 /**
  * Allocates commit-ordered `teams.feed_seq` and inserts all `record_changes`
- * rows in a single atomic SQL CTE, halving `teams` row-lock hold time and
- * eliminating a round-trip per write.
+ * rows in a single atomic SQL CTE, returning the locked team's current
+ * `schema_version` and `active_webhook_count` so downstream job enqueueing
+ * cannot miss concurrently committed webhooks, dynamic lists, or derivations.
  */
-export async function writeChangeRows(
+export async function writeChangeRowsWithTeamState(
   tx: ChangeLogTx,
   author: ChangeAuthor,
   changes: readonly (ChangeIntent | SchemaChangeIntent)[],
-): Promise<number[]> {
-  if (changes.length === 0) return []
+): Promise<{ sequences: number[]; teamState?: ChangeWriteTeamState }> {
+  if (changes.length === 0) return { sequences: [] }
   const count = changes.length
   const payload: SerializedChangeRow[] = new Array<SerializedChangeRow>(count)
   for (let i = 0; i < count; i += 1) {
@@ -66,13 +72,18 @@ export async function writeChangeRows(
   const rowsJson = JSON.stringify(payload)
   const runId = author.provenance?.runId ?? null
   const toolCallId = author.provenance?.toolCallId ?? null
-  const [team] = await tx.$queryRaw<{ feedSeq: bigint }[]>`
+  const [team] = await tx.$queryRaw<{
+    feedSeq: bigint
+    schemaVersion: number
+    activeWebhookCount: number
+  }[]>`
     WITH alloc AS (
       UPDATE teams
-      SET feed_seq = feed_seq + ${count}::bigint, updated_at = CURRENT_TIMESTAMP
+      SET feed_seq = feed_seq + ${count}::bigint,
+          updated_at = GREATEST(updated_at, clock_timestamp() AT TIME ZONE 'UTC')
       WHERE id = ${author.tenant.teamId}::uuid
         AND organization_id = ${author.tenant.organizationId}::uuid
-      RETURNING feed_seq
+      RETURNING feed_seq, schema_version, active_webhook_count
     ),
     inserted AS (
       INSERT INTO record_changes (
@@ -103,7 +114,7 @@ export async function writeChangeRows(
         r.reason,
         r.resulting_version,
         alloc.feed_seq - ${count}::bigint + r.ord,
-        CURRENT_TIMESTAMP
+        clock_timestamp() AT TIME ZONE 'UTC'
       FROM alloc
       CROSS JOIN jsonb_to_recordset(${rowsJson}::jsonb) AS r(
         ord integer,
@@ -121,11 +132,30 @@ export async function writeChangeRows(
       )
       RETURNING seq
     )
-    SELECT feed_seq AS "feedSeq" FROM alloc
+    SELECT
+      feed_seq AS "feedSeq",
+      schema_version AS "schemaVersion",
+      active_webhook_count AS "activeWebhookCount"
+    FROM alloc
   `
   if (team === undefined) throw new ServiceError(ErrorCode.NOT_FOUND, 'Tenant team not found')
   const first = Number(team.feedSeq) - count + 1
   const sequences: number[] = new Array<number>(count)
   for (let i = 0; i < count; i += 1) sequences[i] = first + i
-  return sequences
+  return {
+    sequences,
+    teamState: {
+      schemaVersion: Number(team.schemaVersion),
+      activeWebhookCount: Number(team.activeWebhookCount),
+    },
+  }
+}
+
+export async function writeChangeRows(
+  tx: ChangeLogTx,
+  author: ChangeAuthor,
+  changes: readonly (ChangeIntent | SchemaChangeIntent)[],
+): Promise<number[]> {
+  const result = await writeChangeRowsWithTeamState(tx, author, changes)
+  return result.sequences
 }

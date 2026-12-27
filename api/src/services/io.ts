@@ -49,6 +49,7 @@ export type ChangesSinceResult = {
 type NormalizedInput = {
   cursor: bigint
   head: bigint
+  headSchemaVersion: number
   recordIds?: ReadonlySet<string>
   objectTypeIds?: ReadonlySet<string>
   objectTypeSlugs?: ReadonlySet<string>
@@ -295,7 +296,7 @@ async function feed(
   input: NormalizedInput,
 ): Promise<ChangesSinceResult> {
   const [schema, evaluator] = await Promise.all([
-    loadRequestSchema(deps, ctx),
+    loadRequestSchema(deps, ctx, { knownSchemaVersion: input.headSchemaVersion }),
     loadPolicyEvaluator(deps.db, ctx, [
       { resourceType: 'schema', action: 'view', scopes: [{ scope: 'team', id: ctx.tenant.teamId }] },
       { resourceType: 'record', action: 'view', scopes: [{ scope: 'team', id: ctx.tenant.teamId }] },
@@ -394,12 +395,20 @@ async function normalize(
   const kinds = normalizeKinds(input.kinds)
   const recordIds = input.recordIds === undefined ? undefined : Uuid.array().min(1).max(100).safeParse(input.recordIds)
   if (recordIds !== undefined && !recordIds.success) invalid('/record_ids', 'Supply one to 100 record UUIDs')
+  const team = await deps.db.team.findFirst({
+    where: { id: ctx.tenant.teamId, organizationId: ctx.tenant.organizationId },
+    select: { feedSeq: true, schemaVersion: true },
+  })
+  if (team === null) throw new ServiceError(ErrorCode.NOT_FOUND, 'Tenant team not found')
+  if (input.cursor === undefined && input.from === undefined) {
+    return { changes: [], next_cursor: team.feedSeq.toString(), has_more: false }
+  }
   let objectTypeIds: ReadonlySet<string> | undefined
   let objectTypeSlugs: ReadonlySet<string> | undefined
   if (input.objectTypes !== undefined) {
     const parsed = Slug.array().max(50).safeParse(input.objectTypes)
     if (!parsed.success) invalid('/object_types', 'Object types must be valid slugs')
-    const schema = await loadRequestSchema(deps, ctx)
+    const schema = await loadRequestSchema(deps, ctx, { knownSchemaVersion: team.schemaVersion })
     const selected: LoadedObjectType[] = parsed.data.map((slug) => {
       const objectType = schema.objectTypesBySlug.get(slug)
       if (objectType === undefined) {
@@ -412,18 +421,11 @@ async function normalize(
     objectTypeIds = new Set(selected.map((objectType) => objectType.id))
     objectTypeSlugs = new Set(selected.map((objectType) => objectType.slug))
   }
-  const team = await deps.db.team.findFirst({
-    where: { id: ctx.tenant.teamId, organizationId: ctx.tenant.organizationId },
-    select: { feedSeq: true },
-  })
-  if (team === null) throw new ServiceError(ErrorCode.NOT_FOUND, 'Tenant team not found')
-  if (input.cursor === undefined && input.from === undefined) {
-    return { changes: [], next_cursor: team.feedSeq.toString(), has_more: false }
-  }
   return {
     cursor: input.cursor === undefined ? 0n : cursor(input.cursor),
     head: team.feedSeq,
-    ...(recordIds?.success ? { recordIds: new Set(recordIds.data) } : {}),
+    headSchemaVersion: team.schemaVersion,
+    ...(recordIds?.success ? { recordIds: new Set(recordIds.data.map((id) => id.toLowerCase())) } : {}),
     ...(objectTypeIds === undefined ? {} : { objectTypeIds, objectTypeSlugs }),
     ...(kinds === undefined ? {} : { kinds }),
     limit,

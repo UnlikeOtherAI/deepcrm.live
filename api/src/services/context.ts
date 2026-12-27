@@ -5,7 +5,6 @@ import { resolveTenant, type TenantResolution } from './tenancy.js'
 
 const requestSchemaVersions = new WeakMap<ActorContext, number>()
 const requestPolicyRevisions = new WeakMap<ActorContext, string>()
-const requestActiveWebhookCounts = new WeakMap<ActorContext, number>()
 const requestWriteGuards = new WeakMap<ActorContext, WriteGuardPolicy>()
 
 export function getRequestSchemaVersion(ctx: ActorContext): number | undefined {
@@ -24,14 +23,6 @@ export function clearRequestPolicyRevision(ctx: ActorContext): void {
   requestPolicyRevisions.delete(ctx)
 }
 
-export function getRequestActiveWebhookCount(ctx: ActorContext): number | undefined {
-  return requestActiveWebhookCounts.get(ctx)
-}
-
-export function clearRequestActiveWebhookCount(ctx: ActorContext): void {
-  requestActiveWebhookCounts.delete(ctx)
-}
-
 export function getRequestWriteGuard(ctx: ActorContext): WriteGuardPolicy | undefined {
   return requestWriteGuards.get(ctx)
 }
@@ -43,11 +34,11 @@ export function clearRequestWriteGuard(ctx: ActorContext): void {
 export function loadRequestSchema(
   deps: Pick<AppDeps, 'db'>,
   ctx: ActorContext,
-  options: { useCache?: boolean; refreshVersion?: boolean } = {},
+  options: { useCache?: boolean; refreshVersion?: boolean; knownSchemaVersion?: number } = {},
 ): Promise<LoadedSchema> {
-  const knownSchemaVersion = options.refreshVersion === true
-    ? undefined
-    : requestSchemaVersions.get(ctx)
+  const knownSchemaVersion = options.knownSchemaVersion !== undefined
+    ? options.knownSchemaVersion
+    : (options.refreshVersion === true ? undefined : requestSchemaVersions.get(ctx))
   return loadSchema(deps.db, ctx.tenant, {
     useCache: options.useCache,
     knownSchemaVersion,
@@ -92,7 +83,6 @@ export function buildActorContextFromResolution(
   }
   requestSchemaVersions.set(ctx, tenant.schemaVersion)
   if (tenant.policyRevision !== undefined) requestPolicyRevisions.set(ctx, tenant.policyRevision)
-  if (tenant.activeWebhookCount !== undefined) requestActiveWebhookCounts.set(ctx, tenant.activeWebhookCount)
   if (tenant.writeGuard !== undefined) requestWriteGuards.set(ctx, tenant.writeGuard)
   return ctx
 }

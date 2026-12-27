@@ -1,5 +1,11 @@
 import { createHash } from 'node:crypto'
-import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from 'jose'
+import {
+  createRemoteJWKSet,
+  jwtVerify,
+  type FlattenedJWSInput,
+  type JWTHeaderParameters,
+  type JWTVerifyGetKey,
+} from 'jose'
 import { z } from 'zod'
 
 const MAX_TOKEN_TTL_SECONDS = 300
@@ -8,12 +14,17 @@ const DELEGATION_CACHE_MAX_ENTRIES = 1_024
 const DELEGATION_CACHE_WALL_TTL_MS = 30_000
 const remoteJwksByUrl = new Map<string, JWTVerifyGetKey>()
 
+type ResolvedJwksKey = Awaited<ReturnType<JWTVerifyGetKey>>
+
 type CachedDelegation = {
   claims: UoaDelegation
   issuer: string
   audience: string
   nbf: number | undefined
   wallVerifiedAtMs: number
+  protectedHeader: JWTHeaderParameters
+  jwsInput: FlattenedJWSInput
+  resolvedKey: ResolvedJwksKey
 }
 
 const verifiedDelegationsByJwks = new WeakMap<JWTVerifyGetKey, Map<string, CachedDelegation>>()
@@ -91,13 +102,13 @@ function tokenCacheKey(token: string): string {
   return createHash('sha256').update(token, 'utf8').digest('hex')
 }
 
-function readCachedDelegation(
+async function readCachedDelegation(
   jwks: JWTVerifyGetKey,
   cacheKey: string,
   options: UoaDelegationOptions,
   nowSec: number,
   wallNowMs: number,
-): UoaDelegation | undefined {
+): Promise<UoaDelegation | undefined> {
   const bucket = verifiedDelegationsByJwks.get(jwks)
   if (bucket === undefined) return undefined
   const entry = bucket.get(cacheKey)
@@ -109,6 +120,19 @@ function readCachedDelegation(
   if (entry.issuer !== options.issuer || entry.audience !== options.audience) return undefined
   if (nowSec >= entry.claims.exp || entry.claims.iat > nowSec) return undefined
   if (entry.nbf !== undefined && nowSec < entry.nbf) return undefined
+  // Re-resolve the active signing key from the JWKS resolver without paying for
+  // RSA signature verification: if the key was retired or rotated, evict the
+  // cache entry immediately and fall through to full cryptographic verification.
+  let currentKey: ResolvedJwksKey | undefined
+  try {
+    currentKey = await jwks(entry.protectedHeader, entry.jwsInput)
+  } catch {
+    currentKey = undefined
+  }
+  if (currentKey !== entry.resolvedKey) {
+    bucket.delete(cacheKey)
+    return undefined
+  }
   bucket.delete(cacheKey)
   bucket.set(cacheKey, entry)
   return entry.claims
@@ -140,7 +164,7 @@ export async function verifyUoaDelegation(
   const nowSec = Math.floor(options.now.getTime() / 1000)
   const wallNowMs = Date.now()
   const cacheKey = tokenCacheKey(token)
-  const cached = readCachedDelegation(jwks, cacheKey, options, nowSec, wallNowMs)
+  const cached = await readCachedDelegation(jwks, cacheKey, options, nowSec, wallNowMs)
   if (cached !== undefined) return cached
 
   const verified = await jwtVerify(token, jwks, {
@@ -155,13 +179,19 @@ export async function verifyUoaDelegation(
   if (claims.active.orgId !== claims.org.org_id) throw new Error('Active organisation does not match delegation')
   if (!claims.scope.split(/\s+/u).includes('ai.invoke')) throw new Error('Delegation lacks ai.invoke scope')
   const nbf = typeof verified.payload.nbf === 'number' ? verified.payload.nbf : undefined
-  writeCachedDelegation(jwks, cacheKey, {
-    claims,
-    issuer: options.issuer,
-    audience: options.audience,
-    nbf,
-    wallVerifiedAtMs: wallNowMs,
-  })
+  const [protectedPart, payloadPart, signaturePart] = token.split('.')
+  if (protectedPart !== undefined && payloadPart !== undefined && signaturePart !== undefined) {
+    writeCachedDelegation(jwks, cacheKey, {
+      claims,
+      issuer: options.issuer,
+      audience: options.audience,
+      nbf,
+      wallVerifiedAtMs: wallNowMs,
+      protectedHeader: verified.protectedHeader,
+      jwsInput: { protected: protectedPart, payload: payloadPart, signature: signaturePart },
+      resolvedKey: verified.key,
+    })
+  }
   return claims
 }
 

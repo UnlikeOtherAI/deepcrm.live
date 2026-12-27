@@ -44,8 +44,10 @@ async function livePair(
   fromId: string,
   toId: string,
 ): Promise<[ActiveRecord, ActiveRecord]> {
+  const canonicalFrom = fromId.toLowerCase();
+  const canonicalTo = toId.toLowerCase();
   const rows = await tx.record.findMany({
-    where: { ...tenantWhere(ctx.tenant), id: { in: [fromId, toId] } },
+    where: { ...tenantWhere(ctx.tenant), id: { in: [...new Set([canonicalFrom, canonicalTo])] } },
     select: {
       id: true,
       objectTypeId: true,
@@ -54,7 +56,7 @@ async function livePair(
       mergedIntoId: true,
     },
   });
-  const byId = new Map(rows.map((row) => [row.id, row]));
+  const byId = new Map(rows.map((row) => [row.id.toLowerCase(), row]));
   const check = (id: string): ActiveRecord => {
     const found = byId.get(id);
     if (found === undefined || found.deletedAt !== null)
@@ -65,7 +67,7 @@ async function livePair(
       });
     return found;
   };
-  return [check(fromId), check(toId)];
+  return [check(canonicalFrom), check(canonicalTo)];
 }
 
 function compatible(
@@ -135,19 +137,20 @@ async function bumpVersions(
   ctx: ActorContext,
   endpoints: readonly string[],
 ): Promise<ReadonlyMap<string, number>> {
-  if (endpoints.length === 0) return new Map();
+  const uniqueEndpoints = [...new Set(endpoints.map((id) => id.toLowerCase()))];
+  if (uniqueEndpoints.length === 0) return new Map();
   const rows = await tx.$queryRaw<Array<{ id: string; version: number }>>`
     UPDATE records
-    SET version = version + 1, updated_at = CURRENT_TIMESTAMP
+    SET version = version + 1, updated_at = GREATEST(updated_at, clock_timestamp() AT TIME ZONE 'UTC')
     WHERE organization_id = ${ctx.tenant.organizationId}::uuid
       AND team_id = ${ctx.tenant.teamId}::uuid
-      AND id = ANY(${[...endpoints]}::uuid[])
+      AND id = ANY(${uniqueEndpoints}::uuid[])
       AND deleted_at IS NULL
     RETURNING id, version
   `;
-  if (rows.length !== endpoints.length)
+  if (rows.length !== uniqueEndpoints.length)
     throw new ServiceError(ErrorCode.NOT_FOUND, "Record not found");
-  return new Map(rows.map((row) => [row.id, row.version]));
+  return new Map(rows.map((row) => [row.id.toLowerCase(), row.version]));
 }
 
 function unlinkChanges(
@@ -205,7 +208,9 @@ export async function linkRecords(
 ): Promise<LinkOperationResult> {
   await lockLinkTopology(tx, ctx.tenant.teamId);
   const relationType = relation(schema, input.relationType);
-  if (input.fromRecordId === input.toRecordId)
+  const fromRecordId = input.fromRecordId.toLowerCase();
+  const toRecordId = input.toRecordId.toLowerCase();
+  if (fromRecordId === toRecordId)
     throw new ServiceError(
       ErrorCode.VALIDATION_FAILED,
       "A record cannot link to itself",
@@ -217,16 +222,16 @@ export async function linkRecords(
       activeUntil: null,
       OR: [
         {
-          fromRecordId: input.fromRecordId,
-          toRecordId: input.toRecordId,
+          fromRecordId,
+          toRecordId,
         },
         ...(relationType.cardinality === "many_to_one" ||
         relationType.cardinality === "one_to_one"
-          ? [{ fromRecordId: input.fromRecordId }]
+          ? [{ fromRecordId }]
           : []),
         ...(relationType.cardinality === "one_to_many" ||
         relationType.cardinality === "one_to_one"
-          ? [{ toRecordId: input.toRecordId }]
+          ? [{ toRecordId }]
           : []),
       ],
     },
@@ -243,11 +248,11 @@ export async function linkRecords(
   // transaction can insert or end links while we lock and check endpoints.
   const conflicts = await tx.recordLink.findMany(query);
   await lockRecords(tx, ctx.tenant.teamId, [
-    input.fromRecordId,
-    input.toRecordId,
+    fromRecordId,
+    toRecordId,
     ...conflicts.flatMap((item) => [item.fromRecordId, item.toRecordId]),
   ]);
-  const [from, to] = await livePair(tx, ctx, input.fromRecordId, input.toRecordId);
+  const [from, to] = await livePair(tx, ctx, fromRecordId, toRecordId);
   compatible(relationType, from, to);
   const data = validatedEdgeData(input.data, relationType);
   if (onResolved !== undefined)
@@ -356,12 +361,14 @@ export async function unlinkRecords(
   ctx: ActorContext,
   schema: LoadedSchema,
   relationSlug: string,
-  fromRecordId: string,
-  toRecordId: string,
+  rawFromRecordId: string,
+  rawToRecordId: string,
   onResolved?: ResolvedLinkOperationHandler,
 ): Promise<LinkOperationResult> {
   await lockLinkTopology(tx, ctx.tenant.teamId);
   const relationType = relation(schema, relationSlug);
+  const fromRecordId = rawFromRecordId.toLowerCase();
+  const toRecordId = rawToRecordId.toLowerCase();
   await lockRecords(tx, ctx.tenant.teamId, [fromRecordId, toRecordId]);
   const links = await tx.recordLink.findMany({
     where: {

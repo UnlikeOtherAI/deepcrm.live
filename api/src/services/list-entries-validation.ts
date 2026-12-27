@@ -54,13 +54,14 @@ export async function requireVisibleRecordsOrdered(
   ctx: ActorContext,
   ids: readonly string[],
 ): Promise<Array<{ id: string; objectTypeId: string }>> {
-  const unique = [...new Set(ids)]
+  const normalized = ids.map((id) => id.toLowerCase())
+  const unique = [...new Set(normalized)]
   const found = await findVisibleRecords(deps.db, ctx, unique)
   if (found.length !== unique.length) {
     throw new ServiceError(ErrorCode.NOT_FOUND, 'Record not found')
   }
-  const byId = new Map(found.map((record) => [record.id, record]))
-  return ids.map((id) => {
+  const byId = new Map(found.map((record) => [record.id.toLowerCase(), record]))
+  return normalized.map((id) => {
     const record = byId.get(id)
     if (record === undefined) throw new ServiceError(ErrorCode.NOT_FOUND, 'Record not found')
     return record

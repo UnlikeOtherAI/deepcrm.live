@@ -4,7 +4,7 @@ import { ErrorCode, ServiceError, type ActorContext } from '@deepcrm/schemas'
 import { refreshMatchingRecords, removeMatchingKeys } from '../matching/index.js'
 import type { LoadedSchema } from '../schema/load.js'
 import type { RecordTx } from '../schema/tx.js'
-import { writeChanges, type ChangeIntent } from './changes.js'
+import { writeChangesWithTeamState, type ChangeIntent } from './changes.js'
 import { canonicalJsonValue, type JsonValue } from './json.js'
 import { lockTopologyAndRecords } from './locks.js'
 import { syncUniqueKeys } from './unique-keys.js'
@@ -58,13 +58,14 @@ async function finishLifecycle(
 ): Promise<RecordWriteResult> {
   const allChanges = [...changes, ...linkResult.changes]
     .map((change) => ({ ...change, reason: reason ?? change.reason }))
-  const sequences = await writeChanges(tx, ctx, allChanges)
+  const { sequences, teamState } = await writeChangesWithTeamState(tx, ctx, allChanges)
   return {
     record: presentRow(record),
     created: false,
     changed: true,
     changes: allChanges,
     sequences,
+    ...(teamState === undefined ? {} : { teamState }),
     touchedRecordIds: [...new Set([record.id, ...linkResult.touchedRecordIds])].sort(),
     duplicates: [],
   }
@@ -96,6 +97,7 @@ export async function deleteRecord(
   expectedVersion: number | undefined,
   linkWriter: LinkWriter,
   reason?: string,
+  authorizeLocked?: (record: { id: string; objectTypeId: string }) => Promise<void>,
 ): Promise<RecordWriteResult> {
   await lockTopologyAndRecords(tx, ctx.tenant.teamId, [recordId])
   const record = await tx.record.findFirst({ where: { ...tenantWhere(ctx.tenant), id: recordId } })
@@ -104,6 +106,9 @@ export async function deleteRecord(
     throw new ServiceError(ErrorCode.MERGED, 'Record has been merged', { redirect_to: record.mergedIntoId })
   }
   if (record.deletedAt !== null) throw new ServiceError(ErrorCode.NOT_FOUND, 'Record not found')
+  if (authorizeLocked !== undefined) {
+    await authorizeLocked({ id: record.id, objectTypeId: record.objectTypeId })
+  }
   checkVersion(record, expectedVersion)
   const objectType = schema.objectTypesById.get(record.objectTypeId)
   if (objectType === undefined) {
@@ -146,6 +151,7 @@ export async function restoreRecord(
   expectedVersion: number | undefined,
   linkWriter: LinkWriter,
   reason?: string,
+  authorizeLocked?: (record: { id: string; objectTypeId: string }) => Promise<void>,
 ): Promise<RecordWriteResult> {
   await lockTopologyAndRecords(tx, ctx.tenant.teamId, [recordId])
   const record = await tx.record.findFirst({ where: { ...tenantWhere(ctx.tenant), id: recordId } })
@@ -156,6 +162,9 @@ export async function restoreRecord(
     throw new ServiceError(ErrorCode.MERGED, 'Record has been merged', { redirect_to: record.mergedIntoId })
   }
   if (record.erasedAt !== null) throw new ServiceError(ErrorCode.ERASED, 'Record has been erased')
+  if (authorizeLocked !== undefined) {
+    await authorizeLocked({ id: record.id, objectTypeId: record.objectTypeId })
+  }
   checkVersion(record, expectedVersion)
   const objectType = schema.objectTypesById.get(record.objectTypeId)
   if (objectType === undefined) {

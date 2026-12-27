@@ -52,7 +52,7 @@ export async function presentDuplicates(
   facts: readonly MatchCandidateFact[],
 ): Promise<readonly Candidate[]> {
   if (facts.length === 0) return []
-  const ids = [...new Set(facts.map((fact) => fact.recordId))]
+  const ids = [...new Set(facts.map((fact) => fact.recordId.toLowerCase()))]
   const rows = await tx.record.findMany({
     where: { ...tenantWhere(ctx.tenant), id: { in: ids }, deletedAt: null, mergedIntoId: null },
     select: {
@@ -60,9 +60,9 @@ export async function presentDuplicates(
       objectType: { select: { slug: true } }, visibilityGrants: { select: { uoaUserId: true } },
     },
   })
-  const byId = new Map(rows.filter((row) => canSee(ctx, row)).map((row) => [row.id, row]))
+  const byId = new Map(rows.filter((row) => canSee(ctx, row)).map((row) => [row.id.toLowerCase(), row]))
   return facts.flatMap((fact) => {
-    const row = byId.get(fact.recordId)
+    const row = byId.get(fact.recordId.toLowerCase())
     if (row === undefined) return []
     const decision = evaluator.evaluate({ resourceType: 'record', action: 'view', scopes: scopes(ctx, row.objectTypeId, row.id) })
     if (!decision.allowed || decision.requiresApproval) return []

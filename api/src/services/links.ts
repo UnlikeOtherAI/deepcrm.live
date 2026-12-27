@@ -7,7 +7,7 @@ import type { QueueEnqueueTx } from '@deepcrm/queue'
 import {
   linkRecords as engineLinkRecords,
   unlinkRecords as engineUnlinkRecords,
-  writeChanges,
+  writeChangesWithTeamState,
   type LinkInput,
   type LinkOperationResult,
   type LoadedSchema,
@@ -30,7 +30,15 @@ import { recordBoundary } from './record-boundary.js'
 import { findVisibleRecord, findVisibleRecords, type VisibleRecord } from './record-visibility.js'
 import { enqueueRecordMutationEffects } from './record-mutation-effects.js'
 
-type LinkServiceTx = RecordTx & QueueEnqueueTx & Pick<Db, 'webhook' | 'list'>
+type LinkServiceTx = RecordTx & QueueEnqueueTx & Pick<Db, 'webhook' | 'list' | 'attribute' | 'policyRule'>
+class DeferredLinkPolicyError extends Error {
+  constructor(
+    readonly causeError: ServiceError,
+    readonly descriptor: LinkDescriptor,
+  ) {
+    super(causeError.message)
+  }
+}
 type CommonInput = { idempotencyKey?: string; reason?: string }
 export type LinkRecordsServiceInput = LinkInput & CommonInput
 type UnlinkById = {
@@ -119,17 +127,18 @@ async function authorize(
 }
 
 async function requireVisibleBatch(
-  deps: AppDeps,
+  db: Pick<Db, 'record'>,
   ctx: ActorContext,
   ids: readonly string[],
 ): Promise<VisibleRecord[]> {
-  const unique = [...new Set(ids)]
-  const visible = await findVisibleRecords(deps.db, ctx, unique)
+  const normalized = ids.map((id) => id.toLowerCase())
+  const unique = [...new Set(normalized)]
+  const visible = await findVisibleRecords(db, ctx, unique)
   if (visible.length !== unique.length) {
     throw new ServiceError(ErrorCode.NOT_FOUND, 'Record not found')
   }
-  const byId = new Map(visible.map((record) => [record.id, record]))
-  return ids.map((id) => {
+  const byId = new Map(visible.map((record) => [record.id.toLowerCase(), record]))
+  return normalized.map((id) => {
     const found = byId.get(id)
     if (found === undefined) throw new ServiceError(ErrorCode.NOT_FOUND, 'Record not found')
     return found
@@ -206,19 +215,30 @@ export function assertLinkPolicies(
 }
 
 async function authorizeResolved(
-  deps: AppDeps,
+  tx: LinkServiceTx,
   ctx: ActorContext,
   schema: LoadedSchema,
   descriptor: LinkDescriptor,
   resolved: ResolvedLinkOperation,
   data: Record<string, unknown> | undefined,
 ): Promise<void> {
-  const records = await requireVisibleBatch(deps, ctx, resolved.endpointRecordIds)
+  const records = await requireVisibleBatch(tx, ctx, resolved.endpointRecordIds)
   const relation = schema.relationTypesById.get(resolved.relationTypeId)
   if (relation === undefined) {
     throw new ServiceError(ErrorCode.SCHEMA_CONFLICT, 'Relation type is not active')
   }
-  await authorize(deps, ctx, descriptor, linkPolicyRequests(ctx, relation, records, data), true)
+  const requests = linkPolicyRequests(ctx, relation, records, data)
+  const evaluator = await loadPolicyEvaluator(tx, ctx, requests, true)
+  try {
+    assertLinkPolicies(evaluator, requests)
+  } catch (error) {
+    if (error instanceof ServiceError && (
+      error.code === ErrorCode.POLICY_DENIED || error.code === ErrorCode.APPROVAL_REQUIRED
+    )) {
+      throw new DeferredLinkPolicyError(error, descriptor)
+    }
+    throw error
+  }
 }
 
 async function runWrite(
@@ -229,41 +249,51 @@ async function runWrite(
   operation: (tx: LinkServiceTx) => Promise<LinkOperationResult>,
 ): Promise<LinkServiceResult> {
   const hash = linkArgumentHash(descriptor.args)
-  return deps.db.$transaction(async (tx) => {
-    const serviceTx: LinkServiceTx = tx
-    const reservation = await reserveLinkReplay(serviceTx, ctx, descriptor, hash)
-    if (reservation.kind === 'replay') return reservation.result
-    const engineResult = await operation(serviceTx)
-    const result = await serviceResult(serviceTx, ctx, engineResult)
-    const changes = engineResult.changes.map((change) => ({
-      ...change,
-      reason: descriptor.reason ?? change.reason,
-    }))
-    const sequences = await writeChanges(serviceTx, ctx, changes)
-    const lastSeq = sequences.at(-1)
-    if (lastSeq !== undefined) {
-      await enqueueRecordMutationEffects(serviceTx, ctx, sequences, engineResult.touchedRecordIds, schema)
-    }
-    await storeLinkReplay(serviceTx, ctx, reservation, result)
-    if (lastSeq === undefined) return result
-    await deps.writeAudit(serviceTx, {
-      organizationId: ctx.tenant.organizationId,
-      teamId: ctx.tenant.teamId,
-      actorType: ctx.actor.type,
-      actorId: ctx.actor.id,
-      onBehalfOf: onBehalfOfUserId(ctx),
-      action: descriptor.tool,
-      resourceType: 'link',
-      resourceId: result.link.id,
-      outcome: 'success',
-      reason: descriptor.reason ?? null,
-      metadata: auditMetadata(ctx),
-      requestId: ctx.requestId,
-      ipAddress: null,
-      userAgent: null,
+  try {
+    return await deps.db.$transaction(async (tx) => {
+      const serviceTx: LinkServiceTx = tx
+      const reservation = await reserveLinkReplay(serviceTx, ctx, descriptor, hash)
+      if (reservation.kind === 'replay') return reservation.result
+      const engineResult = await operation(serviceTx)
+      const result = await serviceResult(serviceTx, ctx, engineResult)
+      const changes = engineResult.changes.map((change) => ({
+        ...change,
+        reason: descriptor.reason ?? change.reason,
+      }))
+      const { sequences, teamState } = await writeChangesWithTeamState(serviceTx, ctx, changes)
+      const lastSeq = sequences.at(-1)
+      if (lastSeq !== undefined) {
+        await enqueueRecordMutationEffects(
+          serviceTx, ctx, sequences, engineResult.touchedRecordIds, schema, teamState,
+        )
+      }
+      await storeLinkReplay(serviceTx, ctx, reservation, result)
+      if (lastSeq === undefined) return result
+      await deps.writeAudit(serviceTx, {
+        organizationId: ctx.tenant.organizationId,
+        teamId: ctx.tenant.teamId,
+        actorType: ctx.actor.type,
+        actorId: ctx.actor.id,
+        onBehalfOf: onBehalfOfUserId(ctx),
+        action: descriptor.tool,
+        resourceType: 'link',
+        resourceId: result.link.id,
+        outcome: 'success',
+        reason: descriptor.reason ?? null,
+        metadata: auditMetadata(ctx),
+        requestId: ctx.requestId,
+        ipAddress: null,
+        userAgent: null,
+      })
+      return result
     })
-    return result
-  })
+  } catch (error) {
+    if (error instanceof DeferredLinkPolicyError) {
+      await writeDeniedAudit(deps, ctx, error.descriptor)
+      throw error.causeError
+    }
+    throw error
+  }
 }
 
 async function resolveUnlinkTarget(
@@ -331,7 +361,7 @@ export function linkRecords(
     try {
       const [schema, initialRecords] = await Promise.all([
         loadRequestSchema(deps, ctx),
-        requireVisibleBatch(deps, ctx, [input.fromRecordId, input.toRecordId]),
+        requireVisibleBatch(deps.db, ctx, [input.fromRecordId, input.toRecordId]),
       ])
       const { idempotencyKey, reason, ...engineInput } = input
       const descriptor: LinkDescriptor = {
@@ -359,7 +389,7 @@ export function linkRecords(
         schema,
         engineInput,
         (resolved) => authorizeResolved(
-          deps, ctx, schema, descriptor, resolved, input.data,
+          tx, ctx, schema, descriptor, resolved, input.data,
         ),
       ))
     } catch (error) {
@@ -378,7 +408,7 @@ export function unlinkRecords(
       const target = await resolveUnlinkTarget(deps, ctx, input)
       const [schema, initialRecords] = await Promise.all([
         loadRequestSchema(deps, ctx),
-        requireVisibleBatch(deps, ctx, [target.fromRecordId, target.toRecordId]),
+        requireVisibleBatch(deps.db, ctx, [target.fromRecordId, target.toRecordId]),
       ])
       const descriptor: LinkDescriptor = {
         tool: 'crm_unlink',
@@ -412,7 +442,7 @@ export function unlinkRecords(
         target.fromRecordId,
         target.toRecordId,
         (resolved) => authorizeResolved(
-          deps, ctx, schema, descriptor, resolved, undefined,
+          tx, ctx, schema, descriptor, resolved, undefined,
         ),
       ))
     } catch (error) {

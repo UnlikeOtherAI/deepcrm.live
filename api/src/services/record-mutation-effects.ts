@@ -1,23 +1,65 @@
 import type { Db, Prisma } from '@deepcrm/db'
 import { enqueue, type QueueEnqueueTx } from '@deepcrm/queue'
-import type { LoadedSchema } from '@deepcrm/schema-engine'
+import type { ChangeWriteTeamState, LoadedSchema } from '@deepcrm/schema-engine'
 import { ErrorCode, requireOnBehalfOf, ServiceError, type ActorContext } from '@deepcrm/schemas'
-import { getRequestActiveWebhookCount } from './context.js'
 
 type RawQueryFn = <T = unknown>(
   query: TemplateStringsArray,
   ...values: unknown[]
 ) => Promise<T>
-type MutationEffectsTx = QueueEnqueueTx & Pick<Db, 'webhook' | 'list'> & { $queryRaw?: RawQueryFn }
+type MutationEffectsTx = QueueEnqueueTx & Pick<Db, 'webhook' | 'list'> & {
+  attribute?: Pick<Db['attribute'], 'count'>
+  $queryRaw?: RawQueryFn
+}
+type DerivedRefreshTx = QueueEnqueueTx & {
+  attribute?: Pick<Db['attribute'], 'count'>
+  $queryRaw?: RawQueryFn
+}
+
+async function hasLiveDerivedAttributes(
+  tx: DerivedRefreshTx,
+  ctx: ActorContext,
+  schema?: LoadedSchema,
+  teamState?: ChangeWriteTeamState,
+): Promise<boolean> {
+  if (schema !== undefined && teamState !== undefined && teamState.schemaVersion === schema.schemaVersion) {
+    return schema.hasDerivedAttributes
+  }
+  if (tx.$queryRaw !== undefined) {
+    const rows = await tx.$queryRaw<Array<{ hasDerived: boolean }>>`
+      SELECT EXISTS (
+        SELECT 1 FROM attributes
+        WHERE organization_id = ${ctx.tenant.organizationId}::uuid
+          AND team_id = ${ctx.tenant.teamId}::uuid
+          AND value_source NOT IN ('stored', 'system')
+          AND archived_at IS NULL
+      ) AS "hasDerived"
+    `
+    return rows[0]?.hasDerived ?? false
+  }
+  if (tx.attribute !== undefined) {
+    const count = await tx.attribute.count({
+      where: {
+        organizationId: ctx.tenant.organizationId,
+        teamId: ctx.tenant.teamId,
+        valueSource: { notIn: ['stored', 'system'] },
+        archivedAt: null,
+      },
+    })
+    return count > 0
+  }
+  return true
+}
 
 export async function enqueueDerivedRefresh(
-  tx: QueueEnqueueTx,
+  tx: DerivedRefreshTx,
   ctx: ActorContext,
   touchedRecordIds: readonly string[],
   idempotencyKey: string,
   schema?: LoadedSchema,
+  teamState?: ChangeWriteTeamState,
 ): Promise<void> {
-  if (schema !== undefined && !schema.hasDerivedAttributes) return
+  if (!await hasLiveDerivedAttributes(tx, ctx, schema, teamState)) return
   const sourceRecordIds = [...new Set(touchedRecordIds)].sort()
   if (sourceRecordIds.length === 0) return
   await enqueue(tx, {
@@ -70,51 +112,57 @@ export async function enqueueDynamicListRefresh(
 }
 
 type DynamicListRow = { id: string; evaluationVersion: number }
+type MutationTargets = {
+  dynamicLists: DynamicListRow[]
+  hasActiveWebhooks: boolean
+  hasDerivedAttributes: boolean
+}
 
 async function loadMutationTargets(
   tx: MutationEffectsTx,
   ctx: ActorContext,
-  includeDynamicLists: boolean,
+  includePersonTargets: boolean,
   schema?: LoadedSchema,
-): Promise<{ dynamicLists: DynamicListRow[]; hasActiveWebhooks: boolean }> {
-  const knownWebhookCount = getRequestActiveWebhookCount(ctx)
-  if (schema !== undefined) {
-    const dynamicLists: DynamicListRow[] = includeDynamicLists
+  teamState?: ChangeWriteTeamState,
+): Promise<MutationTargets> {
+  // When `teamState` came from the locked `UPDATE teams SET feed_seq ... RETURNING`
+  // inside this same transaction and `schema_version` has not advanced, both the
+  // webhook count and schema-derived targets are authoritative with 0 extra queries.
+  if (schema !== undefined && teamState !== undefined && teamState.schemaVersion === schema.schemaVersion) {
+    const dynamicLists: DynamicListRow[] = includePersonTargets
       ? schema.dynamicLists
         .map((list) => ({ id: list.id, evaluationVersion: list.evaluationVersion }))
         .sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))
       : []
-    if (knownWebhookCount !== undefined) {
-      return { dynamicLists, hasActiveWebhooks: knownWebhookCount > 0 }
+    return {
+      dynamicLists,
+      hasActiveWebhooks: teamState.activeWebhookCount > 0,
+      hasDerivedAttributes: includePersonTargets && schema.hasDerivedAttributes,
     }
-    if (tx.$queryRaw !== undefined) {
-      const rows = await tx.$queryRaw<Array<{ hasWebhooks: boolean }>>`
-        SELECT EXISTS (
+  }
+  const hasKnownWebhookCount = teamState !== undefined
+  const knownHasActiveWebhooks = teamState !== undefined && teamState.activeWebhookCount > 0
+  if (tx.$queryRaw !== undefined) {
+    const rows = await tx.$queryRaw<Array<{
+      hasWebhooks: boolean
+      hasDerived: boolean
+      lists: DynamicListRow[]
+    }>>`
+      SELECT
+        CASE WHEN ${hasKnownWebhookCount} THEN ${knownHasActiveWebhooks} ELSE EXISTS (
           SELECT 1 FROM webhooks
           WHERE organization_id = ${ctx.tenant.organizationId}::uuid
             AND team_id = ${ctx.tenant.teamId}::uuid
             AND active = true
-        ) AS "hasWebhooks"
-      `
-      return { dynamicLists, hasActiveWebhooks: rows[0]?.hasWebhooks ?? false }
-    }
-    const activeWebhooks = await tx.webhook.count({
-      where: { organizationId: ctx.tenant.organizationId, teamId: ctx.tenant.teamId, active: true },
-    })
-    return { dynamicLists, hasActiveWebhooks: activeWebhooks > 0 }
-  }
-  if (tx.$queryRaw !== undefined) {
-    const rows = await tx.$queryRaw<Array<{ hasWebhooks: boolean; lists: DynamicListRow[] }>>`
-      SELECT
-        ${knownWebhookCount !== undefined ? knownWebhookCount > 0 : false} OR (
-          ${knownWebhookCount === undefined} AND EXISTS (
-            SELECT 1 FROM webhooks
-            WHERE organization_id = ${ctx.tenant.organizationId}::uuid
-              AND team_id = ${ctx.tenant.teamId}::uuid
-              AND active = true
-          )
-        ) AS "hasWebhooks",
-        CASE WHEN ${includeDynamicLists} THEN COALESCE((
+        ) END AS "hasWebhooks",
+        CASE WHEN ${includePersonTargets} THEN EXISTS (
+          SELECT 1 FROM attributes
+          WHERE organization_id = ${ctx.tenant.organizationId}::uuid
+            AND team_id = ${ctx.tenant.teamId}::uuid
+            AND value_source NOT IN ('stored', 'system')
+            AND archived_at IS NULL
+        ) ELSE false END AS "hasDerived",
+        CASE WHEN ${includePersonTargets} THEN COALESCE((
           SELECT jsonb_agg(
             jsonb_build_object('id', id::text, 'evaluationVersion', evaluation_version)
             ORDER BY id ASC
@@ -129,21 +177,25 @@ async function loadMutationTargets(
     return {
       dynamicLists: row?.lists ?? [],
       hasActiveWebhooks: row?.hasWebhooks ?? false,
+      hasDerivedAttributes: row?.hasDerived ?? false,
     }
   }
-  const dynamicLists = includeDynamicLists
+  const dynamicLists = includePersonTargets
     ? await tx.list.findMany({
       where: { organizationId: ctx.tenant.organizationId, teamId: ctx.tenant.teamId, kind: 'dynamic' },
       select: { id: true, evaluationVersion: true },
       orderBy: { id: 'asc' },
     })
     : []
-  const hasActiveWebhooks = knownWebhookCount !== undefined
-    ? knownWebhookCount > 0
+  const hasActiveWebhooks = hasKnownWebhookCount
+    ? knownHasActiveWebhooks
     : (await tx.webhook.count({
       where: { organizationId: ctx.tenant.organizationId, teamId: ctx.tenant.teamId, active: true },
     })) > 0
-  return { dynamicLists, hasActiveWebhooks }
+  const hasDerivedAttributes = includePersonTargets
+    ? await hasLiveDerivedAttributes(tx, ctx)
+    : false
+  return { dynamicLists, hasActiveWebhooks, hasDerivedAttributes }
 }
 
 export async function enqueueRecordMutationEffects(
@@ -152,13 +204,16 @@ export async function enqueueRecordMutationEffects(
   sequences: readonly number[],
   touchedRecordIds: readonly string[],
   schema?: LoadedSchema,
+  teamState?: ChangeWriteTeamState,
 ): Promise<void> {
   const lastSeq = sequences.at(-1)
   if (lastSeq === undefined || touchedRecordIds.length === 0) {
     throw new ServiceError(ErrorCode.INTERNAL, 'Changed record result is incomplete')
   }
   const hasPerson = ctx.onBehalfOf !== null
-  const { dynamicLists, hasActiveWebhooks } = await loadMutationTargets(tx, ctx, hasPerson, schema)
+  const { dynamicLists, hasActiveWebhooks, hasDerivedAttributes } = await loadMutationTargets(
+    tx, ctx, hasPerson, schema, teamState,
+  )
   const visibleNow = new Date(0)
   const jobs: Prisma.QueueJobCreateManyInput[] = []
   for (const recordId of touchedRecordIds) {
@@ -176,11 +231,10 @@ export async function enqueueRecordMutationEffects(
   // write was made for. A subject-attested write is made for nobody, so they
   // refresh on the next write made for a person; search and the feed refresh now.
   if (hasPerson) {
-    const shouldEnqueueDerived = schema === undefined || schema.hasDerivedAttributes
-    const actorPayload = (shouldEnqueueDerived || dynamicLists.length > 0)
+    const actorPayload = (hasDerivedAttributes || dynamicLists.length > 0)
       ? actorContextPayload(ctx)
       : undefined
-    if (shouldEnqueueDerived && actorPayload !== undefined) {
+    if (hasDerivedAttributes && actorPayload !== undefined) {
       const sourceRecordIds = [...new Set(touchedRecordIds)].sort()
       if (sourceRecordIds.length > 0) {
         jobs.push({

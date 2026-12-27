@@ -2,7 +2,7 @@ export { canonicalJson, canonicalJsonValue, canonicalJsonWithText, type JsonValu
 export { computeDisplayName } from './display-name.js'
 export { compiledAttributeValueSchema, validateRecordData } from './validate.js'
 export { assertRecord, createRecord, deleteRecord, restoreRecord, updateRecord } from './write.js'
-export { diffChanges, writeChanges } from './changes.js'
+export { diffChanges, writeChanges, writeChangesWithTeamState, type ChangeWriteTeamState } from './changes.js'
 export { recordAt, recordChangesByIds, recordHistory } from './history.js'
 export { lockKeys, lockLinkTopology, lockRecords } from './locks.js'
 export type { WriteGuardPolicy } from './write-guard.js'

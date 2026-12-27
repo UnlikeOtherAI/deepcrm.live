@@ -105,7 +105,7 @@ function normalize(input: LinkListInput): NormalizedInput {
     invalid('/limit', 'Limit must be an integer from 1 to 200')
   }
   return {
-    recordId: recordId.data,
+    recordId: recordId.data.toLowerCase(),
     ...(relationType === undefined ? {} : { relationType }),
     direction,
     includeHistory: input.includeHistory ?? false,
@@ -363,11 +363,13 @@ async function resolveVisibleAnchor(
 ): Promise<RelatedRow> {
   const original = await deps.db.record.findFirst({
     where: { ...visibleWhere(ctx), id: recordId },
-    select: { id: true, objectTypeId: true, displayName: true, mergedIntoId: true, erasedAt: true },
+    select: { id: true, objectTypeId: true, displayName: true, deletedAt: true, mergedIntoId: true, erasedAt: true },
   })
   if (original === null) throw new ServiceError(ErrorCode.NOT_FOUND, 'Record not found')
   if (original.mergedIntoId === null) {
-    if (original.erasedAt !== null) throw new ServiceError(ErrorCode.NOT_FOUND, 'Record not found')
+    if (original.deletedAt !== null || original.erasedAt !== null) {
+      throw new ServiceError(ErrorCode.NOT_FOUND, 'Record not found')
+    }
     return { id: original.id, objectTypeId: original.objectTypeId, displayName: original.displayName }
   }
   const survivor = await deps.db.record.findFirst({

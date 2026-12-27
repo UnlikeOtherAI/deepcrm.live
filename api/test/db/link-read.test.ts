@@ -319,6 +319,14 @@ describe('link read service', () => {
       recordId: target.anchorId, limit: 0,
     }))
     expect(invalid.code).toBe(ErrorCode.VALIDATION_FAILED)
+    const deletedError = await caught(listRecordLinks(deps, context(target), {
+      recordId: target.deletedId,
+    }))
+    expect(deletedError.code).toBe(ErrorCode.NOT_FOUND)
+    const upper = await listRecordLinks(deps, context(target), {
+      recordId: target.anchorId.toUpperCase(),
+    })
+    expect(upper.links.map((item) => item.related.id)).toEqual([target.outgoingId, target.incomingId])
     const merged = await listRecordLinks(deps, context(target), {
       recordId: target.mergedId,
     })

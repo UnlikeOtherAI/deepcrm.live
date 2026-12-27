@@ -194,53 +194,84 @@ export async function materializeMatchingKeys(
   // Canonical sort on blockEntries + PostgreSQL's unique index on record_match_keys
   // serializes concurrent writers via ON CONFLICT DO NOTHING without a separate
   // advisory-lock round-trip, and writes both lookup + block keys in 1 atomic CTE.
-  const blockRuleIds = blockEntries.map((entry) => entry.rule.id)
-  const blockHashes = blockEntries.map((entry) => entry.normalizedHash)
   const lookupRuleIds = entries.map((entry) => entry.rule.id)
   const lookupHashes = entries.map((entry) => entry.normalizedHash)
-  const insertedRows = await tx.$queryRaw<Array<{ count: number }>>`
-    WITH ins_block AS (
-      INSERT INTO record_match_keys (id, organization_id, team_id, matching_rule_id, normalized_hash, record_id)
-      SELECT
-        gen_random_uuid(),
-        ${objectType.organizationId}::uuid,
-        ${schema.teamId}::uuid,
-        u.rule_id,
-        u.normalized_hash,
-        ${recordId}::uuid
-      FROM unnest(${blockRuleIds}::uuid[], ${blockHashes}::text[]) AS u(rule_id, normalized_hash)
-      ON CONFLICT (matching_rule_id, normalized_hash) DO NOTHING
-      RETURNING 1
-    ),
-    ins_lookup AS (
-      INSERT INTO record_match_lookup_keys (id, organization_id, team_id, matching_rule_id, normalized_hash, record_id)
-      SELECT
-        gen_random_uuid(),
-        ${objectType.organizationId}::uuid,
-        ${schema.teamId}::uuid,
-        u.rule_id,
-        u.normalized_hash,
-        ${recordId}::uuid
-      FROM unnest(${lookupRuleIds}::uuid[], ${lookupHashes}::text[]) AS u(rule_id, normalized_hash)
-      ON CONFLICT (matching_rule_id, normalized_hash, record_id) DO NOTHING
-    )
-    SELECT count(*)::integer AS count FROM ins_block
-  `
-  if ((insertedRows[0]?.count ?? 0) === blockEntries.length) return
-  for (const entry of blockEntries) {
-    const winner = await tx.recordMatchKey.findFirst({
-      where: {
-        ...tenantWhere({ organizationId: objectType.organizationId, teamId: schema.teamId }),
-        matchingRuleId: entry.rule.id, normalizedHash: entry.normalizedHash,
-      },
-      select: { recordId: true },
-    })
-    if (winner !== null && winner.recordId !== recordId) {
-      throw new ServiceError(ErrorCode.DUPLICATE_FOUND, 'A matching record already exists', {
-        attribute: entry.rule.attributeSlugs[0] ?? null, record_id: winner.recordId,
-      })
+  let pendingBlocks = blockEntries
+  const maxBlockInsertAttempts = 3
+
+  for (let attempt = 0; attempt < maxBlockInsertAttempts; attempt += 1) {
+    const blockRuleIds = pendingBlocks.map((entry) => entry.rule.id)
+    const blockHashes = pendingBlocks.map((entry) => entry.normalizedHash)
+    const insertedRows = attempt === 0
+      ? await tx.$queryRaw<Array<{ count: number }>>`
+        WITH ins_block AS (
+          INSERT INTO record_match_keys (id, organization_id, team_id, matching_rule_id, normalized_hash, record_id)
+          SELECT
+            gen_random_uuid(),
+            ${objectType.organizationId}::uuid,
+            ${schema.teamId}::uuid,
+            u.rule_id,
+            u.normalized_hash,
+            ${recordId}::uuid
+          FROM unnest(${blockRuleIds}::uuid[], ${blockHashes}::text[]) AS u(rule_id, normalized_hash)
+          ON CONFLICT (matching_rule_id, normalized_hash) DO NOTHING
+          RETURNING 1
+        ),
+        ins_lookup AS (
+          INSERT INTO record_match_lookup_keys (id, organization_id, team_id, matching_rule_id, normalized_hash, record_id)
+          SELECT
+            gen_random_uuid(),
+            ${objectType.organizationId}::uuid,
+            ${schema.teamId}::uuid,
+            u.rule_id,
+            u.normalized_hash,
+            ${recordId}::uuid
+          FROM unnest(${lookupRuleIds}::uuid[], ${lookupHashes}::text[]) AS u(rule_id, normalized_hash)
+          ON CONFLICT (matching_rule_id, normalized_hash, record_id) DO NOTHING
+        )
+        SELECT count(*)::integer AS count FROM ins_block
+      `
+      : await tx.$queryRaw<Array<{ count: number }>>`
+        WITH ins_block AS (
+          INSERT INTO record_match_keys (id, organization_id, team_id, matching_rule_id, normalized_hash, record_id)
+          SELECT
+            gen_random_uuid(),
+            ${objectType.organizationId}::uuid,
+            ${schema.teamId}::uuid,
+            u.rule_id,
+            u.normalized_hash,
+            ${recordId}::uuid
+          FROM unnest(${blockRuleIds}::uuid[], ${blockHashes}::text[]) AS u(rule_id, normalized_hash)
+          ON CONFLICT (matching_rule_id, normalized_hash) DO NOTHING
+          RETURNING 1
+        )
+        SELECT count(*)::integer AS count FROM ins_block
+      `
+    if ((insertedRows[0]?.count ?? 0) === pendingBlocks.length) return
+
+    const existingRows = await tx.$queryRaw<Array<{ ruleId: string; normalizedHash: string; recordId: string }>>`
+      SELECT k.matching_rule_id AS "ruleId", k.normalized_hash AS "normalizedHash", k.record_id AS "recordId"
+      FROM record_match_keys k
+      JOIN unnest(${blockRuleIds}::uuid[], ${blockHashes}::text[]) AS u(rule_id, normalized_hash)
+        ON k.matching_rule_id = u.rule_id AND k.normalized_hash = u.normalized_hash
+      WHERE k.organization_id = ${objectType.organizationId}::uuid
+        AND k.team_id = ${schema.teamId}::uuid
+    `
+    const ownerByKey = new Map(existingRows.map((row) => [`${row.ruleId}:${row.normalizedHash}`, row.recordId]))
+    const missing: typeof pendingBlocks = []
+    for (const entry of pendingBlocks) {
+      const owner = ownerByKey.get(`${entry.rule.id}:${entry.normalizedHash}`)
+      if (owner !== undefined && owner !== recordId) {
+        throw new ServiceError(ErrorCode.DUPLICATE_FOUND, 'A matching record already exists', {
+          attribute: entry.rule.attributeSlugs[0] ?? null, record_id: owner,
+        })
+      }
+      if (owner !== recordId) missing.push(entry)
     }
+    if (missing.length === 0) return
+    pendingBlocks = missing
   }
+  throw new ServiceError(ErrorCode.INTERNAL, 'Failed to reserve blocking matching keys')
 }
 
 export async function materializeMatchingRecordBatch(
